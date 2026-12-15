@@ -1,11 +1,14 @@
-# Traefik v3 dynamic configuration for Tether (file provider). Replace tether.example.com, the
-# backend address (10.0.0.50) and the admin ranges, then drop it into the file provider directory.
+# Traefik v3 dynamic configuration for Tether (file provider). Replace tether.example.com and the backend
+# address (10.0.0.50), then drop it into the file provider directory.
+# Web UI exposure: as written, the UI is reachable from the internet (sign-in needs two-factor or Entra ID).
+# To keep it on your networks only, add tether-admin-nets as the first middleware of tether-admin and set
+# ADMIN_ALLOWED_CIDRS in Tether's .env to the same ranges.
 # Backend TLS (recommended): install Tether with BACKEND_TLS=1, copy its tls/backend.crt to the Traefik
 # host (here /etc/traefik/certs/tether-backend.crt) and keep the https:// URL and serversTransport below.
 # Without it, use url: "http://10.0.0.50:8000" and remove serversTransport.
 http:
   routers:
-    # Internet-facing: only what a server needs to connect back.
+    # What a server needs to connect back, plus MCP OAuth.
     tether-public:
       rule: "Host(`tether.example.com`) && (PathPrefix(`/c/`) || Path(`/ws/agent`) || Path(`/api/mcp/oauth/callback`) || Path(`/api/mcp/oauth/client.json`) || Path(`/api/health`))"
       entrypoints:
@@ -16,7 +19,18 @@ http:
         - tether-headers
         - tether-ratelimit
       service: tether
-    # Everything else (web UI and API): admin networks only.
+    # Sign-in endpoints: tight per-IP rate limit against password guessing.
+    tether-signin:
+      rule: "Host(`tether.example.com`) && (Path(`/api/login`) || PathPrefix(`/api/auth/`))"
+      entrypoints:
+        - websecure
+      tls: {}
+      priority: 500
+      middlewares:
+        - tether-headers
+        - tether-signin-ratelimit
+      service: tether
+    # Web UI and API.
     tether-admin:
       rule: "Host(`tether.example.com`)"
       entrypoints:
@@ -24,11 +38,13 @@ http:
       tls: {}
       priority: 10
       middlewares:
-        - tether-admin-nets
         - tether-headers
+        - tether-ui-ratelimit
       service: tether
 
   middlewares:
+    # Not used while the UI is open to the internet. To restrict it again, add it first in
+    # tether-admin's middlewares.
     tether-admin-nets:
       ipAllowList:
         sourceRange:
@@ -46,6 +62,16 @@ http:
         average: 20
         period: 1s
         burst: 40
+    tether-signin-ratelimit:
+      rateLimit:
+        average: 10
+        period: 1m
+        burst: 10
+    tether-ui-ratelimit:
+      rateLimit:
+        average: 50
+        period: 1s
+        burst: 200
 
   services:
     tether:

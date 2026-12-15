@@ -158,7 +158,7 @@ export default function McpPage() {
               </div>
             )}
             <div className="grid2">
-              <label>Name<input value={edit.name || ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="ninjaone" /></label>
+              <label>Name<input value={edit.name || ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="rmm" /></label>
               <label>Transport
                 <select value={edit.transport} onChange={(e) => setEdit({ ...edit, transport: e.target.value })}>
                   <option value="http">Remote (streamable HTTP)</option>
@@ -202,7 +202,7 @@ export default function McpPage() {
                     </label>
                     <details open={!!edit.oauth_client_id}>
                       <summary className="small">The provider doesn't allow automatic registration (use your own client ID)</summary>
-                      <div className="muted small">Create an app at the provider (for example an API client app in NinjaOne) with the redirect URI above, then enter its ID here.</div>
+                      <div className="muted small">Create an app at the provider with the redirect URI above, then enter its ID here.</div>
                       <div className="grid2">
                         <label>Client ID<input value={edit.oauth_client_id || ""} onChange={(e) => setEdit({ ...edit, oauth_client_id: e.target.value })} /></label>
                         <label>Client secret{edit.has_client_secret ? " (stored, blank keeps it)" : " (if any)"}

@@ -93,6 +93,7 @@ class GuardMiddleware:
                 for k, v in (("x-content-type-options", "nosniff"), ("x-frame-options", "DENY"),
                              ("referrer-policy", "no-referrer"), ("content-security-policy", CSP),
                              ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+                             ("x-robots-tag", "noindex, nofollow"),
                              ("cache-control", "no-store")):
                     if k.encode() not in present:  # a route's own header (e.g. Cache-Control) wins
                         h.append((k.encode(), v.encode()))
@@ -118,34 +119,62 @@ class LoginIn(BaseModel):
     totp: str | None = None
 
 
-_failed: dict[str, list[float]] = {}
+_failed: dict[str, list[float]] = {}  # "ip:<addr>" / "user:<name>" -> failure times
 _DUMMY_HASH = hash_password("timing-equaliser-not-a-real-password")
+_WINDOW = 900
+_IP_LIMIT, _USER_LIMIT = 10, 20  # failures per 15 minutes from one address / against one account
+
+
+def _recent(key: str) -> list[float]:
+    return [t for t in _failed.get(key, []) if t > time.time() - _WINDOW]
+
+
+def _fail(*keys: str) -> None:
+    now = time.time()
+    for k in keys:
+        _failed[k] = _recent(k) + [now]
+    if len(_failed) > 20000:  # internet-facing: keep the table bounded
+        for k in [k for k, v in _failed.items() if not v or v[-1] < now - _WINDOW]:
+            _failed.pop(k, None)
+
+
+def _audit_login(username: str, ip: str, outcome: str, ok: bool) -> None:
+    db.ex("INSERT INTO audit(ts,username,host,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?,?)",
+          (db.now(), username[:128], ip, "sign-in", f"password sign-in from {ip}", outcome, int(ok), 0))
 
 
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, response: Response):
     ip = request.client.host if request.client else "?"
-    recent = [t for t in _failed.get(ip, []) if t > time.time() - 900]
-    if len(recent) >= 10:
+    name = body.username.strip()[:128]
+    ipk, uk = f"ip:{ip}", f"user:{name.lower()}"
+    if len(_recent(ipk)) >= _IP_LIMIT or len(_recent(uk)) >= _USER_LIMIT:
+        _audit_login(name, ip, "throttled", False)
         raise HTTPException(429, "Too many failed sign-ins. Try again in 15 minutes.")
-    u = db.one("SELECT * FROM users WHERE lower(username)=lower(?)", (body.username.strip(),))
+    u = db.one("SELECT * FROM users WHERE lower(username)=lower(?)", (name,))
     # Hash even for unknown names so response time doesn't reveal which accounts exist.
-    ok = verify_password(body.password, u["pw_hash"] if u else _DUMMY_HASH)
+    ok = verify_password(body.password[:1024], u["pw_hash"] if u else _DUMMY_HASH)
     if not u or not ok:
-        _failed[ip] = recent + [time.time()]
+        _fail(ipk, uk)
+        _audit_login(name, ip, "wrong password", False)
         raise HTTPException(401, "Wrong username or password")
     if u["disabled"]:
+        _audit_login(name, ip, "account disabled", False)
         raise HTTPException(403, "This account is disabled. Ask an admin.")
     if sso.enabled() and settings.password_login == "admins" and u["role"] != "admin":
+        _audit_login(name, ip, "password sign-in not allowed", False)
         raise HTTPException(403, "Sign in with Microsoft.")
     secret = decrypt(u.get("totp_secret_enc"))
     if secret:
         if not body.totp:
             raise HTTPException(401, "mfa_required")
         if not verify_totp(secret, body.totp, u["id"]):
-            _failed[ip] = recent + [time.time()]
+            _fail(ipk, uk)
+            _audit_login(name, ip, "wrong 2FA code", False)
             raise HTTPException(401, "Wrong authentication code")
-    _failed.pop(ip, None)
+    _failed.pop(ipk, None)
+    _failed.pop(uk, None)
+    _audit_login(u["username"], ip, "signed in", True)
     db.ex("UPDATE users SET last_login=? WHERE id=?", (db.now(), u["id"]))
     response.set_cookie(COOKIE, create_session(u["id"]), httponly=True, samesite="strict",
                         secure=settings.cookie_secure, max_age=settings.session_hours * 3600)
@@ -164,6 +193,12 @@ def _sso_page(target: str) -> HTMLResponse:
     from html import escape
     return HTMLResponse(f'<!doctype html><meta http-equiv="refresh" content="0;url={escape(target)}">'
                         f'<title>Signing in</title><p>Signing in… <a href="{escape(target)}">continue</a></p>')
+
+
+def _audit_sso(username: str, request: Request, outcome: str, ok: bool) -> None:
+    ip = request.client.host if request.client else "?"
+    db.ex("INSERT INTO audit(ts,username,host,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?,?)",
+          (db.now(), username, ip, "sign-in", f"Microsoft sign-in from {ip}", outcome, int(ok), 0))
 
 
 @app.get("/api/auth/entra/start")
@@ -191,9 +226,11 @@ async def entra_callback(request: Request, code: str = "", state: str = "", erro
             raise sso.SsoError("Entra: " + (error_description.splitlines()[0][:200] if error_description else error))
         u = await sso.finish(mcp_oauth.public_url(), code, state, request.cookies.get(sso.FLOW_COOKIE))
     except (sso.SsoError, httpx.HTTPError) as e:
+        _audit_sso("?", request, f"refused: {str(e)[:150]}", False)
         resp = _sso_page("/?sso_error=" + quote(str(e) or "Entra is unreachable"))
     else:
         db.ex("UPDATE users SET last_login=? WHERE id=?", (db.now(), u["id"]))
+        _audit_sso(u["username"], request, "signed in", True)
         resp = _sso_page("/")
         resp.set_cookie(COOKIE, create_session(u["id"], "entra"), httponly=True, samesite="strict",
                         secure=settings.cookie_secure, max_age=settings.session_hours * 3600)
@@ -254,7 +291,7 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/me")
 def me(request: Request, user=User):
-    # Remember how browsers reach us (behind Caddy this is the public https URL); used for OAuth
+    # Remember how browsers reach us (behind the reverse proxy this is the public https URL); used for OAuth
     # redirect URIs and the connect command when PUBLIC_URL isn't set.
     detected = str(request.base_url).rstrip("/")
     if detected != db.get_setting("detected_public_url"):
@@ -263,6 +300,7 @@ def me(request: Request, user=User):
     return {"username": user["username"], "display_name": user["display_name"] or user["username"],
             "sso": user["method"] == "entra",
             "role": user["role"], "must_change_password": bool(user["must_change_password"]),
+            "workflows_enabled": settings.workflows_enabled,
             "has_api_key": bool(hatz.api_key), "base_url": settings.hatz_base_url,
             "mfa_enabled": bool(u and u["totp_secret_enc"]), "require_mfa": settings.require_mfa,
             "public_url": mcp_oauth.public_url(), "public_url_from_env": bool(settings.public_url)}
@@ -728,6 +766,14 @@ async def delete_mcp(sid: int, user=Admin):
 
 
 # ------------------------------------------------------------------- workflows ----
+def _workflows_on() -> None:
+    if not settings.workflows_enabled:
+        raise HTTPException(404, "Workflows are switched off on this server (WORKFLOWS_ENABLED).")
+
+
+WorkflowsOn = Depends(_workflows_on)
+
+
 class WorkflowIn(BaseModel):
     name: str
     description: str = ""
@@ -739,12 +785,12 @@ class WorkflowIn(BaseModel):
 
 
 @app.get("/api/workflows")
-def list_workflows(user=User):
+def list_workflows(user=User, _wf=WorkflowsOn):
     return db.q("SELECT * FROM workflows ORDER BY category, name")
 
 
 @app.post("/api/workflows")
-def create_workflow(body: WorkflowIn, user=Admin):
+def create_workflow(body: WorkflowIn, user=Admin, _wf=WorkflowsOn):
     slug = "custom-" + "".join(c if c.isalnum() else "-" for c in body.name.lower()).strip("-") + f"-{int(time.time())}"
     wid = db.ex("INSERT INTO workflows(slug,name,description,category,prompt,requires_host,args_hint,default_mode,builtin) "
                 "VALUES(?,?,?,?,?,?,?,?,0)", (slug, body.name, body.description, body.category, body.prompt,
@@ -753,7 +799,7 @@ def create_workflow(body: WorkflowIn, user=Admin):
 
 
 @app.put("/api/workflows/{wid}")
-def update_workflow(wid: int, body: WorkflowIn, user=Admin):
+def update_workflow(wid: int, body: WorkflowIn, user=Admin, _wf=WorkflowsOn):
     db.ex("UPDATE workflows SET name=?,description=?,category=?,prompt=?,requires_host=?,args_hint=?,default_mode=?,builtin=0 "
           "WHERE id=?", (body.name, body.description, body.category, body.prompt, int(body.requires_host),
                          body.args_hint, body.default_mode, wid))
@@ -761,7 +807,7 @@ def update_workflow(wid: int, body: WorkflowIn, user=Admin):
 
 
 @app.delete("/api/workflows/{wid}")
-def delete_workflow(wid: int, user=Admin):
+def delete_workflow(wid: int, user=Admin, _wf=WorkflowsOn):
     db.ex("DELETE FROM workflows WHERE id=?", (wid,))
     return {"ok": True}
 
@@ -774,7 +820,7 @@ class RunWorkflowIn(BaseModel):
 
 
 @app.post("/api/workflows/{wid}/run")
-def run_workflow(wid: int, body: RunWorkflowIn, user=Operator):
+def run_workflow(wid: int, body: RunWorkflowIn, user=Operator, _wf=WorkflowsOn):
     wf = db.one("SELECT * FROM workflows WHERE id=?", (wid,))
     if not wf:
         raise HTTPException(404)

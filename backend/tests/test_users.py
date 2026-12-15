@@ -86,6 +86,13 @@ def main():
             if isinstance(admin.get("/api/audit?tool=users").json(), dict) else \
             [r["command"] for r in admin.get("/api/audit?tool=users").json()]
         assert any("created alice" in a for a in actions) and any("deleted vic" in a for a in actions), actions
+        # Sign-in attempts are audited and throttled (per address and per account).
+        rows = admin.get("/api/audit?tool=sign-in").json()
+        rows = rows.get("rows", rows) if isinstance(rows, dict) else rows
+        assert any(r["decision"] == "signed in" for r in rows) and any(r["decision"] == "wrong password" for r in rows)
+    with TestClient(app) as attacker:
+        codes = [attacker.post("/api/login", json={"username": "admin", "password": f"guess-{i}"}).status_code for i in range(12)]
+        assert codes[:10] == [401] * 10 and codes[10:] == [429, 429], codes
     print("user management tests passed")
 
 

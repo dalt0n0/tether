@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tether installer for a Debian 12 / Ubuntu 22.04+ LXC or VM. Run as root from the tether folder:
+# Tether installer for a Debian 12+ / Ubuntu 22.04+ machine. Run as root from the tether folder:
 #   bash deploy/install.sh
 # Safe to run again: it keeps an existing .env and database, rebuilds and restarts.
-# Non-interactive: TETHER_DOMAIN=tether.example.com ADMIN_ALLOWED_CIDRS="192.168.1.0/24" bash deploy/install.sh
+# Tether runs behind your own reverse proxy (Traefik, nginx...), which owns TLS and the public name.
+# Non-interactive: TETHER_DOMAIN=tether.example.com TRUSTED_PROXY=10.0.0.2 BACKEND_TLS=1 bash deploy/install.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -64,24 +65,24 @@ if [ ! -f .env ]; then
 fi
 chmod 600 .env
 
-# ---- reverse proxy mode -------------------------------------------------------------------------
-# TRUSTED_PROXY=<ip> (env or .env) means an existing proxy such as Traefik terminates TLS:
-# use docker-compose.external-proxy.yml and let only that IP reach port 8000.
+# ---- reverse proxy ------------------------------------------------------------------------
+# TRUSTED_PROXY: the IP your reverse proxy connects from. Only it may reach port 8000 and set
+# X-Forwarded-* headers.
 [ -n "${TRUSTED_PROXY:-}" ] && setval TRUSTED_PROXY "$TRUSTED_PROXY"
 TRUSTED_PROXY="$(getval TRUSTED_PROXY)"
-if [ -n "$TRUSTED_PROXY" ]; then
-  setval COMPOSE_FILE docker-compose.external-proxy.yml
-  MODE=external
-else
-  MODE=caddy
+if [ -z "$TRUSTED_PROXY" ] && [ -t 0 ]; then
+  read -rp "IP address of your reverse proxy (e.g. the Traefik host): " TRUSTED_PROXY
+  [ -n "$TRUSTED_PROXY" ] && setval TRUSTED_PROXY "$TRUSTED_PROXY"
 fi
+[ -n "$TRUSTED_PROXY" ] || die "Set TRUSTED_PROXY to your reverse proxy's IP (see README, Reverse proxy)."
+sed -i '/^COMPOSE_FILE=/d' .env  # older installs selected docker-compose.external-proxy.yml (now docker-compose.yml)
 
-# ---- backend TLS (external proxy mode) ------------------------------------------------------
+# ---- backend TLS ---------------------------------------------------------------------------
 # BACKEND_TLS=1 encrypts the proxy -> Tether hop too: Tether serves HTTPS on 8000 with its own
 # certificate, and the proxy trusts exactly that certificate (copy tls/backend.crt to the proxy).
 [ -n "${BACKEND_TLS:-}" ] && setval BACKEND_TLS "$BACKEND_TLS"
 mkdir -p tls
-if [ "$MODE" = external ] && [ "$(getval BACKEND_TLS)" = 1 ]; then
+if [ "$(getval BACKEND_TLS)" = 1 ]; then
   if [ ! -s tls/backend.crt ] || [ ! -s tls/backend.key ]; then
     CTIP="$(hostname -I | awk '{print $1}')"
     say "Creating the backend TLS certificate for $CTIP"
@@ -103,20 +104,18 @@ DOMAIN="$(getval TETHER_DOMAIN)"; PUB="$(getval PUBLIC_URL)"
 [ -n "$(getval SECRET_KEY)" ] || die "SECRET_KEY is empty in .env."
 [[ "$PUB" == https://* ]] || die "PUBLIC_URL must start with https:// (it is '$PUB')."
 [ "$PUB" = "https://$DOMAIN" ] || warn "PUBLIC_URL ($PUB) does not match TETHER_DOMAIN ($DOMAIN)."
-[ -n "$(getval ADMIN_ALLOWED_CIDRS)" ] || warn "ADMIN_ALLOWED_CIDRS is empty: the web UI would be open to the internet."
+case " $(getval ADMIN_ALLOWED_CIDRS) " in
+  *" 0.0.0.0/0 "*|"  ") warn "The web UI is open to the internet: keep REQUIRE_MFA=true (or use Entra ID sign-in)." ;;
+esac
+[ "$(getval REQUIRE_MFA)" = true ] || warn "REQUIRE_MFA is not true: accounts can sign in with a password alone."
 [ -n "$(getval HATZ_API_KEY)" ] || warn "No HATZ_API_KEY yet. Add it under Settings after signing in."
 RESOLVED="$(getent ahostsv4 "$DOMAIN" | awk '{print $1; exit}' || true)"
-if [ -z "$RESOLVED" ]; then warn "$DOMAIN does not resolve yet. Let's Encrypt will fail until it points at your WAN IP."
+if [ -z "$RESOLVED" ]; then warn "$DOMAIN does not resolve yet: point it at your reverse proxy."
 else say "$DOMAIN resolves to $RESOLVED"; fi
 
-# ---- build, validate, start -----------------------------------------------------------------
-if [ "$MODE" = caddy ]; then
-  say "Validating the Caddy configuration"
-  docker compose run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null \
-    || die "Caddyfile is invalid (see above)."
-else
-  say "External proxy mode: port 8000 will only accept connections from $TRUSTED_PROXY"
-  cat > /usr/local/sbin/tether-firewall <<FW
+# ---- firewall, build, start -----------------------------------------------------------------
+say "Port 8000 will only accept connections from $TRUSTED_PROXY"
+cat > /usr/local/sbin/tether-firewall <<FW
 #!/bin/sh
 # Allow Tether's published port 8000 only from the reverse proxy ($TRUSTED_PROXY).
 iptables -N TETHER 2>/dev/null || iptables -F TETHER
@@ -127,8 +126,8 @@ iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport 8000 -j TETHER 2>/de
 iptables -C DOCKER-USER -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 8000 -j TETHER 2>/dev/null \
   || iptables -I DOCKER-USER -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 8000 -j TETHER
 FW
-  chmod 755 /usr/local/sbin/tether-firewall
-  cat > /etc/systemd/system/tether-firewall.service <<'UNIT'
+chmod 755 /usr/local/sbin/tether-firewall
+cat > /etc/systemd/system/tether-firewall.service <<'UNIT'
 [Unit]
 Description=Restrict Tether port 8000 to the reverse proxy
 After=docker.service
@@ -140,12 +139,11 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable tether-firewall.service >/dev/null 2>&1
-fi
+systemctl daemon-reload
+systemctl enable tether-firewall.service >/dev/null 2>&1
 say "Building and starting (first build takes a few minutes)"
 docker compose up -d --build
-[ "$MODE" = external ] && systemctl restart tether-firewall.service
+systemctl restart tether-firewall.service
 
 say "Waiting for Tether to report healthy"
 for _ in $(seq 1 60); do
@@ -158,9 +156,8 @@ done
 LANIP="$(hostname -I | awk '{print $1}')"
 echo
 say "Tether is running."
-echo "   Web UI (from an allowed network):  $PUB   (LAN: https://$LANIP needs split DNS or hairpin NAT; use the name)"
-if [ "$MODE" = caddy ]; then echo "   Port-forward TCP 443 and TCP 80 on your router to $LANIP"
-elif [ -n "$(getval TLS_CERT_FILE)" ]; then
+echo "   Web UI (through your reverse proxy): $PUB"
+if [ -n "$(getval TLS_CERT_FILE)" ]; then
   echo "   Point your proxy at https://$LANIP:8000 and pin $(pwd)/tls/backend.crt (see deploy/traefik-tether.yaml)"
   echo "   Backend certificate SHA-256: $(openssl x509 -in tls/backend.crt -noout -fingerprint -sha256 | cut -d= -f2)"
 else echo "   Point your proxy at http://$LANIP:8000 (see deploy/traefik-tether.yaml; BACKEND_TLS=1 encrypts this hop)"; fi

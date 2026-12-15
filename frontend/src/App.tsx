@@ -70,7 +70,7 @@ export default function App() {
         <div className="brand">
           <span className="logo">T</span> Tether
         </div>
-        {NAV.filter(([to]) => to !== "/users" || isAdmin).map(([to, label, d]) => (
+        {NAV.filter(([to]) => (to !== "/users" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, d]) => (
           <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d={d} />
@@ -105,7 +105,7 @@ export default function App() {
           <Route path="/sessions" element={<Sessions />} />
           <Route path="/hosts" element={<Navigate to="/sessions" replace />} />
           <Route path="/console/:id" element={<Console />} />
-          <Route path="/workflows" element={<Workflows />} />
+          {me.workflows_enabled && <Route path="/workflows" element={<Workflows />} />}
           <Route path="/mcp" element={<McpPage />} />
           <Route path="/audit" element={<Audit />} />
           <Route path="/settings" element={<SettingsPage />} />

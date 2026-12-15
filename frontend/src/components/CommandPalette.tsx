@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, Host } from "../api";
+import { useMe } from "../me";
 
 /**
  * Ctrl+K command bar. One line gets you a remote session:
@@ -16,6 +17,7 @@ export default function CommandPalette() {
   const [wfs, setWfs] = useState<any[]>([]);
   const [sel, setSel] = useState(0);
   const nav = useNavigate();
+  const wfOn = !!useMe().me?.workflows_enabled;
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -33,7 +35,7 @@ export default function CommandPalette() {
       setQ("");
       setSel(0);
       api<Host[]>("/api/hosts").then((hs) => setHosts(hs.filter((h) => h.connected)));
-      api("/api/workflows").then(setWfs);
+      if (wfOn) api("/api/workflows").then(setWfs);
     }
   }, [open]);
 
@@ -60,7 +62,7 @@ export default function CommandPalette() {
       const mode = v === "auto" ? "auto" : v === "ro" ? "readonly" : "approve";
       if (h) out.push({ label: `Agent on ${h.name} (${mode}): ${tail || "…type the problem"}`, run: () => tail && startChat(h, tail, mode) });
       else hosts.slice(0, 8).forEach((x) => out.push({ label: `${v} ${x.name} <problem>`, hint: x.address, run: () => setQ(`${v} ${x.name} `) }));
-    } else if (v === "wf") {
+    } else if (v === "wf" && wfOn) {
       wfs.filter((w) => !a1 || w.slug.includes(a1) || w.name.toLowerCase().includes(a1.toLowerCase())).slice(0, 8).forEach((w) => {
         const h = rest[0] ? findHost(rest[0]) : undefined;
         out.push({
@@ -80,11 +82,11 @@ export default function CommandPalette() {
         out.push({ label: `Console: ${h.name}`, hint: "ps " + h.name, run: () => nav(`/console/${h.id}`) });
         out.push({ label: `Troubleshoot: ${h.name}`, hint: "fix " + h.name + " <problem>", run: () => setQ(`fix ${h.name} `) });
       });
-      [["Chat", "/chat"], ["Dashboard", "/dashboard"], ["Sessions", "/sessions"], ["Workflows", "/workflows"], ["Audit log", "/audit"], ["Settings", "/settings"]]
+      [["Chat", "/chat"], ["Dashboard", "/dashboard"], ["Sessions", "/sessions"], ...(wfOn ? [["Workflows", "/workflows"]] : []), ["Audit log", "/audit"], ["Settings", "/settings"]]
         .filter(([l]) => !ql || l.toLowerCase().includes(ql)).forEach(([l, p]) => out.push({ label: `Go to ${l}`, run: () => nav(p) }));
     }
     return out;
-  }, [q, hosts, wfs]);
+  }, [q, hosts, wfs, wfOn]);
 
   if (!open) return null;
   const go = (i: number) => {
@@ -99,7 +101,7 @@ export default function CommandPalette() {
         <input
           autoFocus
           value={q}
-          placeholder="connect · ps dc01 · fix web02 IIS returns 503 · auto sql01 clear tempdb · wf health-check dc01"
+          placeholder="connect · ps dc01 · fix web02 IIS returns 503 · auto sql01 clear tempdb"
           onChange={(e) => { setQ(e.target.value); setSel(0); }}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown") { e.preventDefault(); setSel((s) => Math.min(actions.length - 1, s + 1)); }
@@ -117,7 +119,7 @@ export default function CommandPalette() {
           {!actions.length && <div className="muted pad small">No matches</div>}
         </div>
         <div className="palette-foot muted small">
-          <code>ps &lt;host&gt;</code> console · <code>fix &lt;host&gt; &lt;problem&gt;</code> agent (approve) · <code>auto</code> / <code>ro</code> other modes · <code>wf &lt;workflow&gt; &lt;host&gt;</code>
+          <code>ps &lt;host&gt;</code> console · <code>fix &lt;host&gt; &lt;problem&gt;</code> agent (approve) · <code>auto</code> / <code>ro</code> other modes{wfOn && <> · <code>wf &lt;workflow&gt; &lt;host&gt;</code></>}
         </div>
       </div>
     </div>

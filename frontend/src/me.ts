@@ -25,6 +25,6 @@ export function useMe() {
 
 export const ROLE_INFO: Record<Role, string> = {
   viewer: "Sees conversations, sessions, dashboards and the audit log. Can't run anything.",
-  operator: "Chats with the agent, approves commands, uses the console, connects servers and runs workflows.",
-  admin: "Everything, plus users, settings, MCP servers and workflow editing.",
+  operator: "Chats with the agent, approves commands, uses the console, and connects servers.",
+  admin: "Everything, plus users, settings and MCP servers.",
 };

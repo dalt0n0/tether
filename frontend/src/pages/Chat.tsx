@@ -285,7 +285,7 @@ export default function Chat() {
           {!items.length && (
             <div className="empty">
               <h2>What are we fixing?</h2>
-              <p className="muted">Attach a host, pick an approval mode, and describe the problem. Or start a playbook from Workflows.</p>
+              <p className="muted">Attach a host, pick an approval mode, and describe the problem.</p>
               <div className="suggestions">
                 {["Why is the server slow right now?", "Check disk space and what is using it", "Which automatic services are stopped and why?", "Summarise errors in the event logs from the last 24h"].map((s) => (
                   <button key={s} className="btn ghost" onClick={() => setInput(s)}>{s}</button>

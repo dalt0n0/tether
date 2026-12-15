@@ -1,19 +1,22 @@
 # Tether
 
 A self-hosted web app for running an AI operations agent on top of the **Hatz AI API**: a model picker,
-agentic troubleshooting with approval modes, MCP tools (with OAuth), reusable workflows, charts, an audit log,
-and **ephemeral, encrypted connect-back PowerShell sessions** to servers outside your network.
+agentic troubleshooting with approval modes, MCP tools (with OAuth), charts, an audit log, multiple users
+with roles and Entra ID sign-in, and **ephemeral, encrypted connect-back PowerShell sessions** to servers
+outside your network.
 
 ```
-                 your LAN / VPN only                          internet (port-forwarded 443)
 Engineer's browser ──HTTPS──┐                        ┌── Server: elevated PowerShell window
                             ▼                        ▼     irm https://tether.example.com/c/<one-time code> | iex
-                    Caddy (TLS 1.2+, Let's Encrypt, path + IP filtering)
-                            │  internal Docker network
+              your reverse proxy (Traefik, nginx...: TLS, public name, rate limits)
+                            │  HTTPS with a pinned certificate (BACKEND_TLS=1) or HTTP on a trusted network
                             ▼
-                    Tether (FastAPI + React) ──► Hatz AI (ai.hatz.ai/v1/anthropic, any tenant model)
-                      agent loop · approvals · audit (SQLite) · MCP (stdio / HTTP + OAuth)
+                    Tether (FastAPI + React, port 8000) ──► Hatz AI (ai.hatz.ai/v1/anthropic)
+                      agent loop · approvals · audit (SQLite) · MCP (stdio / HTTP + OAuth) · users
 ```
+
+Tether ships as one container. TLS, the public DNS name and the port forward are yours to run on a reverse
+proxy; a complete Traefik guide is below.
 
 ## How remote sessions work
 
@@ -49,8 +52,8 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, deny with a note to the agent, or allow every command on that server for the rest of the chat. |
 | **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Known servers keep notes and tags for the agent, but no credentials. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
-| **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. `wf health-check dc01` runs a workflow. |
-| **Workflows** | 10 built-in playbooks: health check, disk space, event log triage, service troubleshooter, Windows Update, AD health, network diagnostics, performance snapshot, security audit, pending reboot. You can add your own with `{args}`. |
+| **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
+| **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. |
 | **Visualisation** | The agent can draw bar, line, area, pie, gauge and table charts inline (`render_chart`). The dashboard shows tokens per day and model, commands per day and host, approval decisions and live sessions. |
 | **MCP** | Stdio servers (`npx` / `uvx`, run inside the container) or streamable HTTP servers. HTTP servers can use **OAuth with auto-discovery** (see below), API-key headers or no auth. Their tools appear to the agent as `mcp__server__tool`. Tools marked read-only skip approval. |
 | **Audit log** | Every command and every session start and end: who, which server, from which IP, risk, decision, result, duration and output. Filterable, with CSV export. |
@@ -58,17 +61,16 @@ There is no persistence, service, scheduled task or stored secret on the server.
 ## Security model
 
 **Network**
-- Only Caddy is published. The app has no published port and trusts forwarded headers only from Caddy's
-  fixed internal address.
-- From the internet, only these answer: `/c/<code>`, `/ws/agent`, the MCP OAuth callback and `/api/health`.
-- The web UI and API answer only `ADMIN_ALLOWED_CIDRS` (your LAN or VPN). This is enforced in Caddy *and* in
-  the app. Everything else gets a 404.
+- Port 8000 accepts connections only from your reverse proxy (`TRUSTED_PROXY`, enforced by an iptables rule the
+  installer adds), and the app trusts `X-Forwarded-*` headers only from that address.
+- The connect endpoints (`/c/<code>`, `/ws/agent`), the MCP OAuth callback and client metadata, and
+  `/api/health` are always reachable. The web UI and API answer only `ADMIN_ALLOWED_CIDRS`; everything else
+  gets a 404. Set it to `0.0.0.0/0 ::/0` to use the UI from anywhere (see "Using the UI without a VPN").
 
 **Transport (hop by hop)**
 - Server ↔ proxy (internet): TLS 1.2/1.3 only, AEAD/ECDHE cipher suites, HSTS, a public CA certificate.
-- Proxy ↔ Tether: in Caddy mode both run on one Docker host (internal bridge network). Behind an existing
-  proxy on another machine, set `BACKEND_TLS=1` so this hop is HTTPS too, with Tether's own certificate pinned
-  by the proxy (see "Behind an existing reverse proxy").
+- Proxy ↔ Tether: set `BACKEND_TLS=1` so this hop is HTTPS too, with Tether's own certificate pinned by the
+  proxy (see "Reverse proxy with Traefik"). Without it, this hop is plain HTTP.
 - Tether ↔ Hatz, Entra ID and HTTP MCP servers: HTTPS with normal certificate validation.
 - The proxy terminates TLS, so it sees traffic in the clear: run it on a host you trust as much as Tether.
 - The connect script uses .NET's normal certificate validation, which can't be turned off from the server.
@@ -83,7 +85,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 - Optional Microsoft Entra ID single sign-on (OpenID Connect, code flow + PKCE; see "Single sign-on").
 - Passwords are hashed with scrypt.
 - Login tokens are stored hashed, in httpOnly, `Secure`, `SameSite=Strict` cookies.
-- Sign-in is rate limited.
+- Failed sign-ins are limited per address and per account, and every sign-in is audited with its source IP.
 - TOTP two-factor uses any authenticator app, has replay protection, and can be required for everyone with
   `REQUIRE_MFA=true`.
 - Changing a password signs out every other session.
@@ -122,14 +124,15 @@ The account from `ADMIN_USERNAME`/`ADMIN_PASSWORD` is the first admin. Admins ad
 | Role | Can |
 |---|---|
 | viewer | See conversations, sessions, dashboards and the audit log. Runs nothing. |
-| operator | Chat with the agent, approve commands, use the console, create connect commands, run workflows. |
-| admin | Everything, plus users, server settings, MCP servers and workflow editing. |
+| operator | Chat with the agent, approve commands, use the console, create connect commands. |
+| admin | Everything, plus users, server settings and MCP servers. |
 
 - A new account gets a one-time password, shown once. At first sign-in the person must choose their own (12+ characters), then set up two-factor if `REQUIRE_MFA` is on.
 - Reset password and reset two-factor sign the person out everywhere. Disabling an account signs it out and blocks sign-in; delete keeps their audit history.
 - The last active admin can't be demoted, disabled or deleted.
 - Every command, approval and user change is recorded in the audit log under the account that did it. Approvals are credited to whoever clicked, not whoever started the conversation.
 - Roles are enforced by the server on every request and WebSocket; the UI only hides what a role can't use.
+
 ## Single sign-on (Microsoft Entra ID)
 
 1. Entra admin center > **App registrations** > **New registration**. Name it Tether, *Accounts in this
@@ -158,66 +161,121 @@ How accounts are matched:
 - Enforce MFA for Tether with Entra Conditional Access; Tether's own TOTP isn't asked for Microsoft sign-ins.
 - Disabling a user in Tether blocks them even if Entra still lets them in.
 
-## Deploy on Proxmox
+## Deploy
 
-1. **Create the container** (on the Proxmox host, as root). This makes an unprivileged Debian 12 LXC with
-   nesting + keyctl for Docker, 2 cores, 4 GB RAM and 16 GB disk. It also gives the container a Proxmox
-   firewall that only lets 80/443 in.
-   ```bash
-   bash deploy/create-lxc.sh 140 local-lvm vmbr0 dhcp        # or e.g. 192.168.1.60/24,gw=192.168.1.1
-   ```
-2. **Copy Tether in and install.**
-   ```bash
-   pct push 140 tether.tar.gz /root/tether.tar.gz
-   pct enter 140
-   mkdir -p /opt/tether && tar xzf /root/tether.tar.gz -C /opt/tether && cd /opt/tether
-   bash deploy/install.sh
-   ```
-   The installer:
-   - installs Docker from Docker's own repository;
-   - creates `.env` (mode 600) with a random `SECRET_KEY` and a random first admin password;
-   - asks for the public name, the networks allowed to open the UI and the Hatz API key (optional, input
-     hidden);
-   - checks DNS and validates the Caddyfile, then builds, starts and waits until the app is healthy;
-   - prints the first sign-in once.
-
-   It can also run without prompts:
-   `TETHER_DOMAIN=tether.example.com ADMIN_ALLOWED_CIDRS="192.168.1.0/24" bash deploy/install.sh`.
-   Running it again later keeps `.env` and the database, and rebuilds.
-3. **Set up DNS and the port forward.**
-   - Create a public DNS record `tether.example.com` → your WAN IP.
-   - Forward **TCP 443** and **TCP 80** (80 is only for the Let's Encrypt HTTP challenge and redirects) to
-     the container.
-   - Inside your network, either let the same name resolve to the container's LAN IP (split DNS) or rely on
-     NAT hairpinning, so the browser uses the same `https://` name.
-4. **Sign in** from your LAN with the printed password. Set up two-factor (required by default), then change
-   the password under Settings.
-
-**Behind an existing reverse proxy (Traefik, Zoraxy, nginx).** If another proxy already owns 443, run
-Tether without its Caddy:
+Tether installs on any Debian 12+/Ubuntu 22.04+ machine (VM, container with Docker support, or bare metal)
+that your reverse proxy can reach. Providing that machine, its network and its backups is up to you.
 
 ```bash
-TETHER_DOMAIN=tether.example.com ADMIN_ALLOWED_CIDRS="10.0.0.0/8 192.168.1.0/24" TRUSTED_PROXY=<proxy IP> BACKEND_TLS=1 bash deploy/install.sh
+# as root on the Debian machine
+git clone https://github.com/dalt0n0/tether /opt/tether && cd /opt/tether
+TETHER_DOMAIN=tether.example.com TRUSTED_PROXY=<proxy IP> BACKEND_TLS=1 bash deploy/install.sh
 ```
 
-- This uses `docker-compose.external-proxy.yml`, which publishes port 8000.
-- It trusts `X-Forwarded-*` headers only from `TRUSTED_PROXY`.
-- It installs a `tether-firewall` service, so port 8000 accepts connections from that IP only.
-- For Traefik, put [deploy/traefik-tether.yaml](deploy/traefik-tether.yaml) in the file-provider
-  directory. It opens only the connect paths to the internet, limits the UI to your ranges, adds HSTS and
-  security headers, and rate-limits the public paths.
-- `BACKEND_TLS=1` encrypts the proxy -> Tether hop: the installer creates a certificate in `tls/` (ECDSA P-256,
-  for the container's IP) and Tether serves HTTPS on 8000. Copy `tls/backend.crt` to the proxy host and point
-  the template's `serversTransport` at it, so the proxy trusts exactly that certificate. The installer prints
-  its SHA-256 fingerprint.
+The installer:
+- installs Docker Engine and the compose plugin from Docker's own repository, if missing;
+- creates `.env` (mode 600) with a random `SECRET_KEY` and a random first admin password, and asks for the
+  public name, the networks allowed to open the UI, the proxy's IP and the Hatz API key (optional, input
+  hidden) when they aren't given;
+- with `BACKEND_TLS=1`, creates Tether's backend certificate in `tls/` and prints its fingerprint;
+- adds the `tether-firewall` service so port 8000 only accepts connections from `TRUSTED_PROXY`;
+- builds, starts and waits until the app is healthy, then prints the first sign-in once.
+
+Running it again (for example after `git pull`) keeps `.env`, the certificate and the database, and rebuilds.
+
+Then:
+1. **Set up your reverse proxy** (next section), public DNS for `tether.example.com` pointing at it, and
+   the port forward of TCP 443 to it.
+2. **Sign in** with the printed password. Set up two-factor (required by default), then change the password
+   under Settings and remove `ADMIN_PASSWORD` from `.env`.
+
+## Reverse proxy with Traefik
+
+Tether expects the proxy to terminate TLS for the public name, pass WebSockets through and forward to port
+8000. This guide uses Traefik v3 with the file provider; [deploy/traefik-tether.yaml](deploy/traefik-tether.yaml)
+is a complete dynamic configuration to start from.
+
+**1. Static configuration** (usually `/etc/traefik/traefik.yaml`). You need an HTTPS entrypoint with a
+certificate for the name, an HTTP→HTTPS redirect, and the file provider:
+```yaml
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint: { to: websecure, scheme: https }
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt        # or a wildcard certificate you already have
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: you@example.com
+      storage: /etc/traefik/acme.json
+      tlsChallenge: {}
+providers:
+  file:
+    directory: /etc/traefik/conf.d
+    watch: true
+```
+Traefik's defaults are TLS 1.2+ with modern cipher suites, so nothing else is needed for TLS. Don't set
+`forwardedHeaders.insecure`: Traefik must overwrite client-supplied `X-Forwarded-For`, because Tether's
+allowlist, rate limits and audit log use the address Traefik reports.
+
+**2. Backend certificate.** With `BACKEND_TLS=1`, copy Tether's certificate to the Traefik host and check the
+fingerprint against the one the installer printed:
+```bash
+scp root@<tether host>:/opt/tether/tls/backend.crt /etc/traefik/certs/tether-backend.crt
+openssl x509 -in /etc/traefik/certs/tether-backend.crt -noout -fingerprint -sha256
+```
+The certificate is issued for the Tether host's IP, so use that IP in the service URL. It's valid for 825
+days; to renew, delete `tls/backend.*`, rerun the installer and copy the new one.
+
+**3. Dynamic configuration.** Copy `deploy/traefik-tether.yaml` to `/etc/traefik/conf.d/tether.yaml` and
+replace `tether.example.com` and `10.0.0.50`. It defines three routers on the same host name:
+
+| Router | Matches | Middlewares | Purpose |
+|---|---|---|---|
+| `tether-public` (priority 1000) | `/c/*`, `/ws/agent`, `/api/mcp/oauth/callback`, `/api/mcp/oauth/client.json`, `/api/health` | headers, 20 req/s per IP | What servers and OAuth providers must reach |
+| `tether-signin` (priority 500) | `/api/login`, `/api/auth/*` | headers, 10 req/min per IP | Slows password guessing |
+| `tether-admin` (priority 10) | everything else (UI and API) | headers, 50 req/s per IP | The web UI. Add `tether-admin-nets` first to keep it on your networks |
+
+The headers middleware adds HSTS (2 years), `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The service
+points at `https://<tether IP>:8000` through the `tether-backend` serversTransport, which trusts exactly the
+pinned certificate. Without backend TLS, use `http://<tether IP>:8000` and drop `serversTransport`.
+
+WebSockets (`/ws/agent`, the console and chat) need no extra configuration in Traefik.
+
+**4. Check it.**
+```bash
+curl -sI https://tether.example.com/api/health          # 200, with Strict-Transport-Security
+curl -s  https://tether.example.com/api/mcp/oauth/client.json   # Tether's OAuth client metadata
+curl -s -o /dev/null -w '%{http_code}\n' --tls-max 1.1 https://tether.example.com/api/health   # 000: refused
+curl -s -o /dev/null -w '%{http_code}\n' http://<tether IP>:8000/api/health   # from any host but the proxy: times out
+```
+Then create a connect command in **Sessions** and run it on a server outside your network.
+
+Other proxies work the same way: route the public paths above to Tether, pass WebSockets, set
+`X-Forwarded-For`/`X-Forwarded-Proto`, and (for backend TLS) trust `tls/backend.crt` for the upstream.
+
+**Using the UI without a VPN.** Set `ADMIN_ALLOWED_CIDRS="0.0.0.0/0 ::/0"` in `.env` and leave
+`tether-admin-nets` off the `tether-admin` router (as in the template). Then:
+- Keep `REQUIRE_MFA=true`: a password alone never signs anyone in. Better still, turn on Entra ID sign-in with
+  Conditional Access and set `PASSWORD_LOGIN=admins`.
+- Failed sign-ins are limited per address (10 per 15 minutes) and per account (20 per 15 minutes) in the app,
+  on top of the proxy's 10 a minute per IP on the sign-in paths.
+- Every sign-in, successful or not, is in the audit log with its source IP (filter the tool `sign-in`).
 
 **Hardening checklist**
-- [ ] `ADMIN_ALLOWED_CIDRS` lists only your LAN/VPN ranges. From a phone on mobile data, `https://tether.example.com/` should return 404.
-- [ ] `REQUIRE_MFA=true`, and every account has two-factor set up.
-- [ ] Proxmox firewall on the container: allow 80/443 in, deny everything else. If you can, allow outbound only to `ai.hatz.ai`, Let's Encrypt and your MCP servers.
-- [ ] Keep the host and images up to date: `docker compose pull && docker compose up -d --build`.
+- [ ] `REQUIRE_MFA=true`, and every account has two-factor set up (or signs in with Entra ID).
+- [ ] `BACKEND_TLS=1`, with the certificate pinned in the proxy.
+- [ ] `ADMIN_ALLOWED_CIDRS` lists only your networks, unless you use the UI without a VPN as described above.
+- [ ] A host or network firewall in front of the machine as well: allow 8000 from the proxy only. If you can, allow outbound only to `ai.hatz.ai`, `login.microsoftonline.com` and your MCP servers.
+- [ ] Keep the host and image up to date: `git pull && bash deploy/install.sh`.
 - [ ] Back up the `tether-data` volume **together with `.env`** (without the same `SECRET_KEY`, encrypted values can't be read).
-- [ ] Optional: put a geo-IP or CrowdSec filter in front of `/c/*` and `/ws/agent` if you only support certain regions.
+- [ ] Optional: a geo-IP or CrowdSec middleware in front of the public routers.
 
 ## Connecting a server
 
@@ -229,21 +287,22 @@ TETHER_DOMAIN=tether.example.com ADMIN_ALLOWED_CIDRS="10.0.0.0/8 192.168.1.0/24"
 It works with Windows PowerShell 5.1 (Server 2012 R2 and later, with TLS 1.2) and PowerShell 7. The server
 needs outbound HTTPS to your public name and nothing else.
 
-## MCP with OAuth (NinjaOne, Inforcer and other OAuth-protected MCP servers)
+## MCP servers with OAuth
 
 Add the server with transport *Remote (streamable HTTP)*, its MCP URL and authentication *OAuth*. Then:
 
 1. Tether calls the server and reads the `401 WWW-Authenticate` header and its
    `/.well-known/oauth-protected-resource` metadata (RFC 9728). This tells it the authorization server.
-2. It reads that server's metadata (RFC 8414 / OpenID discovery) and registers itself as a client through
-   dynamic client registration (RFC 7591), when the provider allows it.
+2. It reads that server's metadata (RFC 8414 / OpenID discovery). If the server supports Client ID Metadata
+   Documents, Tether's client ID is `https://<PUBLIC_URL>/api/mcp/oauth/client.json`;
+   otherwise it registers through dynamic client registration (RFC 7591) where allowed.
 3. A sign-in tab opens. You approve access with the provider, which redirects to
    `https://<PUBLIC_URL>/api/mcp/oauth/callback`. Tokens are stored encrypted and refreshed automatically.
 
-If the provider doesn't allow dynamic registration, create an API/OAuth app there (for NinjaOne: Administration
-→ Apps → API → add a client app with the authorization-code grant). Use the redirect URI shown in the dialog,
-then enter its client ID, and secret if it has one, under *use your own client ID*. Scopes are optional;
-without them Tether asks for what the server advertises. *Re-authenticate* clears tokens and signs in again.
+If the provider supports neither, create an OAuth client app in its admin console with the authorization-code grant
+and the redirect URI shown in the dialog. Enter its client ID, and secret if it has one, under
+*use your own client ID*. Scopes are optional; without them Tether asks for what the server advertises.
+*Re-authenticate* clears tokens and signs in again.
 
 ## How it talks to Hatz
 
@@ -270,7 +329,7 @@ Mocks and tests:
 - Run without a Hatz key: start `uvicorn tests.mock_hatz:app --port 9000` and set
   `HATZ_BASE_URL=http://127.0.0.1:9000/v1`, `HATZ_API_KEY=mock`.
 - OAuth MCP mock: `uvicorn tests.mock_oauth_mcp:app --port 9100`.
-- Unit tests: `python tests/test_core.py`.
+- Tests: `python tests/test_core.py`, `test_users.py`, `test_sso.py` (mock Entra), `test_fetch.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
 
 ## Layout
@@ -284,11 +343,12 @@ backend/app/
   safety.py        read-only classifier + protected patterns
   mcp_manager.py   MCP clients (stdio + streamable HTTP)
   mcp_oauth.py     MCP OAuth: discovery, dynamic registration, encrypted token store, callback
-  workflows.py     built-in playbooks
+  sso.py           Microsoft Entra ID sign-in (OpenID Connect)
+  workflows.py     saved playbooks (off unless WORKFLOWS_ENABLED=true)
   hatz.py          Hatz client (Anthropic-compatible route + model list)
   security.py      passwords, hashed login sessions, TOTP, vault
-frontend/src/      React UI (chat, sessions, console, workflows, MCP, audit, dashboard, settings)
-deploy/            Caddyfile
+frontend/src/      React UI (chat, sessions, console, MCP, audit, dashboard, users, settings)
+deploy/            installer (Debian/Ubuntu), Traefik dynamic configuration
 ```
 
 ## Limits to know
@@ -296,4 +356,5 @@ deploy/            Caddyfile
 - The read-only classifier is conservative, but it is still a heuristic: unknown commands count as changes. In Approve mode it decides what runs without asking, so on sensitive servers leave *auto-approve read-only* off or use Read-only mode.
 - Interactive programs that wait for input (`Read-Host`, `pause`, editors) hang until the command timeout. Cancel stops them.
 - Commands run one at a time per session (the agent and the console queue behind each other).
-- Single admin account for now. The schema has a users table, so roles and multiple users can be added.
+- Workflows (saved playbooks) are switched off while they're reworked; `WORKFLOWS_ENABLED=true` brings back
+  the current version.

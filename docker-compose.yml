@@ -1,3 +1,6 @@
+# Tether: just the service. TLS, the public name and path filtering belong to your reverse proxy
+# (see "Reverse proxy" in the README and deploy/traefik-tether.yaml). install.sh firewalls port 8000
+# so only TRUSTED_PROXY can reach it.
 services:
   tether:
     build: .
@@ -8,16 +11,14 @@ services:
     environment:
       COOKIE_SECURE: "true"
       ALLOW_INSECURE_AGENT: "false"
-      FORWARDED_ALLOW_IPS: "172.30.88.2"
+      # Only the proxy may set X-Forwarded-For / -Proto (uvicorn reads this variable).
+      FORWARDED_ALLOW_IPS: ${TRUSTED_PROXY:?set TRUSTED_PROXY in .env to your reverse proxy's IP}
+    ports:
+      - "${TETHER_BIND:-0.0.0.0}:8000:8000"
     volumes:
       - tether-data:/data
-    # Not published: only Caddy reaches it, over the internal network.
-    expose:
-      - "8000"
-    networks:
-      internal:
-        ipv4_address: 172.30.88.10
-    # Hardening: read-only root, no capabilities, no privilege escalation, bounded resources.
+      # Backend TLS (BACKEND_TLS=1): install.sh creates the certificate; the proxy pins it.
+      - ./tls:/tls:ro
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -27,38 +28,5 @@ services:
     pids_limit: 512
     mem_limit: 2g
 
-  # TLS terminator and the only thing exposed to the network. Port-forward 443 (and 80 for
-  # Let's Encrypt HTTP-01) to this. The admin UI is limited to ADMIN_ALLOWED_CIDRS here too.
-  caddy:
-    image: caddy:2
-    container_name: tether-caddy
-    restart: unless-stopped
-    env_file: .env
-    ports:
-      - "443:443"
-      - "80:80"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    networks:
-      internal:
-        ipv4_address: 172.30.88.2
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
-    security_opt:
-      - no-new-privileges:true
-    depends_on:
-      - tether
-
-networks:
-  internal:
-    ipam:
-      config:
-        - subnet: 172.30.88.0/24
-
 volumes:
   tether-data:
-  caddy-data:
-  caddy-config:

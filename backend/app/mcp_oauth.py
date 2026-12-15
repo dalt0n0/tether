@@ -29,7 +29,7 @@ from .settings import settings
 
 CALLBACK_PATH = "/api/mcp/oauth/callback"
 # Client ID Metadata Document (CIMD): this URL *is* Tether's client_id at authorization servers that
-# support it (Inforcer, and the MCP spec going forward), instead of dynamic client registration.
+# advertise client_id_metadata_document_supported (the MCP spec's successor to dynamic client registration).
 CLIENT_METADATA_PATH = "/api/mcp/oauth/client.json"
 SIGN_IN_TIMEOUT = 900  # seconds the flow waits for the user to finish signing in
 
