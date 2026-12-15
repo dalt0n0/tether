@@ -1,0 +1,64 @@
+services:
+  tether:
+    build: .
+    image: tether:latest
+    container_name: tether
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      COOKIE_SECURE: "true"
+      ALLOW_INSECURE_AGENT: "false"
+      FORWARDED_ALLOW_IPS: "172.30.88.2"
+    volumes:
+      - tether-data:/data
+    # Not published: only Caddy reaches it, over the internal network.
+    expose:
+      - "8000"
+    networks:
+      internal:
+        ipv4_address: 172.30.88.10
+    # Hardening: read-only root, no capabilities, no privilege escalation, bounded resources.
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+
+  # TLS terminator and the only thing exposed to the network. Port-forward 443 (and 80 for
+  # Let's Encrypt HTTP-01) to this. The admin UI is limited to ADMIN_ALLOWED_CIDRS here too.
+  caddy:
+    image: caddy:2
+    container_name: tether-caddy
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      internal:
+        ipv4_address: 172.30.88.2
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - tether
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.30.88.0/24
+
+volumes:
+  tether-data:
+  caddy-data:
+  caddy-config:

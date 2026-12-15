@@ -1,0 +1,61 @@
+# Traefik v3 dynamic configuration for Tether (file provider). Replace tether.example.com, the
+# backend address (10.0.0.50) and the admin ranges, then drop it into the file provider directory.
+# Backend TLS (recommended): install Tether with BACKEND_TLS=1, copy its tls/backend.crt to the Traefik
+# host (here /etc/traefik/certs/tether-backend.crt) and keep the https:// URL and serversTransport below.
+# Without it, use url: "http://10.0.0.50:8000" and remove serversTransport.
+http:
+  routers:
+    # Internet-facing: only what a server needs to connect back.
+    tether-public:
+      rule: "Host(`tether.example.com`) && (PathPrefix(`/c/`) || Path(`/ws/agent`) || Path(`/api/mcp/oauth/callback`) || Path(`/api/health`))"
+      entrypoints:
+        - websecure
+      tls: {}
+      priority: 1000
+      middlewares:
+        - tether-headers
+        - tether-ratelimit
+      service: tether
+    # Everything else (web UI and API): admin networks only.
+    tether-admin:
+      rule: "Host(`tether.example.com`)"
+      entrypoints:
+        - websecure
+      tls: {}
+      priority: 10
+      middlewares:
+        - tether-admin-nets
+        - tether-headers
+      service: tether
+
+  middlewares:
+    tether-admin-nets:
+      ipAllowList:
+        sourceRange:
+          - 10.0.0.0/8
+          - 192.168.0.0/16
+    tether-headers:
+      headers:
+        stsSeconds: 63072000
+        stsIncludeSubdomains: true
+        frameDeny: true
+        contentTypeNosniff: true
+        referrerPolicy: no-referrer
+    tether-ratelimit:
+      rateLimit:
+        average: 20
+        period: 1s
+        burst: 40
+
+  services:
+    tether:
+      loadBalancer:
+        servers:
+          - url: "https://10.0.0.50:8000"
+        serversTransport: tether-backend
+
+  serversTransports:
+    # Trust exactly Tether's own certificate for the proxy -> Tether hop (no public CA involved).
+    tether-backend:
+      rootCAs:
+        - /etc/traefik/certs/tether-backend.crt

@@ -1,0 +1,24 @@
+# Secrets and runtime data: never commit
+.env
+.env.*
+!.env.example
+tls/
+*.key
+*.pem
+**/data/
+**/data-dev/
+*.db
+*.db-wal
+*.db-shm
+
+# Build output and caches
+backend/static/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.tsbuildinfo
+*.tar.gz
+.DS_Store

@@ -1,0 +1,122 @@
+"""Tiny SQLite layer. Calls are short, so they run inline under a lock (WAL mode)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from .settings import settings
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, pw_hash TEXT NOT NULL, created_at REAL);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hosts (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, address TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'winrm', port INTEGER, username TEXT,
+  secret_enc TEXT, ssh_key_enc TEXT, auth TEXT NOT NULL DEFAULT 'negotiate',
+  use_ssl INTEGER NOT NULL DEFAULT 1, verify_cert INTEGER NOT NULL DEFAULT 1,
+  shell TEXT NOT NULL DEFAULT 'powershell', tags TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+  default_mode TEXT, last_info TEXT, host_key TEXT, configuration_name TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, transport TEXT NOT NULL,
+  command TEXT, args TEXT NOT NULL DEFAULT '[]', env_enc TEXT, url TEXT, headers_enc TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1, created_at REAL);
+CREATE TABLE IF NOT EXISTS conversations (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL, mode TEXT NOT NULL,
+  host_id INTEGER, created_at REAL, updated_at REAL);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, role TEXT NOT NULL,
+  content TEXT NOT NULL, meta TEXT, created_at REAL);
+CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, username TEXT, conversation_id INTEGER,
+  host TEXT, tool TEXT NOT NULL, command TEXT, risk TEXT, decision TEXT NOT NULL,
+  ok INTEGER, duration_ms INTEGER, output TEXT);
+CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, conversation_id INTEGER, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS workflows (
+  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'General', prompt TEXT NOT NULL, requires_host INTEGER NOT NULL DEFAULT 1,
+  args_hint TEXT NOT NULL DEFAULT '', default_mode TEXT, builtin INTEGER NOT NULL DEFAULT 0);
+"""
+
+_lock = threading.RLock()
+_conn: sqlite3.Connection | None = None
+
+
+def conn() -> sqlite3.Connection:
+    global _conn
+    if _conn is None:
+        _conn = sqlite3.connect(settings.db_path, check_same_thread=False, isolation_level=None)
+        _conn.row_factory = sqlite3.Row
+        _conn.execute("PRAGMA journal_mode=WAL")
+        _conn.execute("PRAGMA foreign_keys=ON")
+        _conn.executescript(SCHEMA)
+        _migrate(_conn)
+    return _conn
+
+
+# Columns added after the first release: (table, column, definition)
+MIGRATIONS = [
+    ("mcp_servers", "auth_type", "TEXT NOT NULL DEFAULT 'none'"),  # none | headers | oauth
+    ("mcp_servers", "oauth_client_id", "TEXT"),
+    ("mcp_servers", "oauth_client_secret_enc", "TEXT"),
+    ("mcp_servers", "oauth_scope", "TEXT"),
+    ("mcp_servers", "oauth_state_enc", "TEXT"),  # encrypted JSON: tokens + registered client
+    ("hosts", "last_seen", "REAL"),
+    ("users", "totp_secret_enc", "TEXT"),
+    # Multi-user. Accounts that existed before roles were added become admins.
+    ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
+    ("users", "display_name", "TEXT"),
+    ("users", "disabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "last_login", "REAL"),
+    ("users", "created_by", "TEXT"),
+    ("conversations", "created_by", "TEXT"),
+    ("users", "entra_oid", "TEXT"),
+    ("sessions", "method", "TEXT NOT NULL DEFAULT 'password'"),
+]
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    for table, col, definition in MIGRATIONS:
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if col not in cols:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
+
+
+def q(sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:
+    with _lock:
+        return [dict(r) for r in conn().execute(sql, params).fetchall()]
+
+
+def one(sql: str, params: tuple | list = ()) -> dict[str, Any] | None:
+    rows = q(sql, params)
+    return rows[0] if rows else None
+
+
+def ex(sql: str, params: tuple | list = ()) -> int:
+    with _lock:
+        cur = conn().execute(sql, params)
+        return cur.lastrowid or cur.rowcount
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    row = one("SELECT value FROM settings WHERE key=?", (key,))
+    return json.loads(row["value"]) if row else default
+
+
+def set_setting(key: str, value: Any) -> None:
+    ex("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+       (key, json.dumps(value)))
+
+
+def now() -> float:
+    return time.time()

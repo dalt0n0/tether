@@ -1,0 +1,1003 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, mcp_oauth, sso, workflows
+from .agent import DEFAULTS, MODES, cfg, runners
+from .hatz import hatz
+from .mcp_manager import mcp
+from .remote import AgentSession, enrollment, remote, upsert_host
+from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
+                       ensure_admin, has_role, hash_password, new_totp_secret, require_role, require_user,
+                       temp_password, totp_uri, verify_password, verify_totp, ws_user)
+from .settings import settings
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.validate()
+    db.conn()
+    ensure_admin()
+    workflows.seed()
+    await mcp.start_all()
+    reaper = asyncio.create_task(remote.reap())
+    yield
+    reaper.cancel()
+    await mcp.stop_all()
+    await remote.close_all()
+
+
+app = FastAPI(title="Tether", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+User = Depends(require_user)          # any signed-in account (viewers included)
+Operator = Depends(require_role("operator"))  # may run things
+Admin = Depends(require_role("admin"))        # may change configuration and accounts
+
+# Paths reachable from the internet (the port-forwarded side). Everything else is admin-only.
+PUBLIC_PREFIXES = ("/c/", "/ws/agent", mcp_oauth.CALLBACK_PATH, "/api/health")
+_ADMIN_NETS = settings.admin_networks()
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+def _client_ip(scope) -> str:
+    c = scope.get("client")
+    return c[0] if c else ""
+
+
+def _admin_allowed(ip: str) -> bool:
+    if not _ADMIN_NETS:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in n for n in _ADMIN_NETS)
+
+
+class GuardMiddleware:
+    """Admin UI/API only from allowed networks; security headers on every HTTP response."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if not path.startswith(PUBLIC_PREFIXES) and not _admin_allowed(_client_ip(scope)):
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 4403})
+                return
+            return await PlainTextResponse("Not found", 404)(scope, receive, send)
+        if scope["type"] == "websocket":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                h = message.setdefault("headers", [])
+                for k, v in (("x-content-type-options", "nosniff"), ("x-frame-options", "DENY"),
+                             ("referrer-policy", "no-referrer"), ("content-security-policy", CSP),
+                             ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+                             ("cache-control", "no-store")):
+                    h.append((k.encode(), v.encode()))
+            await send(message)
+
+        return await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(GuardMiddleware)
+
+
+def _origin_ok(ws: WebSocket) -> bool:
+    """Block cross-site WebSocket hijacking on the UI sockets."""
+    origin = ws.headers.get("origin", "")
+    host = ws.headers.get("host", "")
+    return bool(origin) and origin.split("://", 1)[-1] == host
+
+
+# ------------------------------------------------------------------------ auth ----
+class LoginIn(BaseModel):
+    username: str
+    password: str
+    totp: str | None = None
+
+
+_failed: dict[str, list[float]] = {}
+_DUMMY_HASH = hash_password("timing-equaliser-not-a-real-password")
+
+
+@app.post("/api/login")
+def login(body: LoginIn, request: Request, response: Response):
+    ip = request.client.host if request.client else "?"
+    recent = [t for t in _failed.get(ip, []) if t > time.time() - 900]
+    if len(recent) >= 10:
+        raise HTTPException(429, "Too many failed sign-ins. Try again in 15 minutes.")
+    u = db.one("SELECT * FROM users WHERE lower(username)=lower(?)", (body.username.strip(),))
+    # Hash even for unknown names so response time doesn't reveal which accounts exist.
+    ok = verify_password(body.password, u["pw_hash"] if u else _DUMMY_HASH)
+    if not u or not ok:
+        _failed[ip] = recent + [time.time()]
+        raise HTTPException(401, "Wrong username or password")
+    if u["disabled"]:
+        raise HTTPException(403, "This account is disabled. Ask an admin.")
+    if sso.enabled() and settings.password_login == "admins" and u["role"] != "admin":
+        raise HTTPException(403, "Sign in with Microsoft.")
+    secret = decrypt(u.get("totp_secret_enc"))
+    if secret:
+        if not body.totp:
+            raise HTTPException(401, "mfa_required")
+        if not verify_totp(secret, body.totp, u["id"]):
+            _failed[ip] = recent + [time.time()]
+            raise HTTPException(401, "Wrong authentication code")
+    _failed.pop(ip, None)
+    db.ex("UPDATE users SET last_login=? WHERE id=?", (db.now(), u["id"]))
+    response.set_cookie(COOKIE, create_session(u["id"]), httponly=True, samesite="strict",
+                        secure=settings.cookie_secure, max_age=settings.session_hours * 3600)
+    return {"username": u["username"], "mfa_setup_required": settings.require_mfa and not secret}
+
+
+# ---- Microsoft Entra ID single sign-on
+@app.get("/api/auth/config")
+def auth_config():
+    return {"entra": sso.enabled(), "password_login": settings.password_login if sso.enabled() else "all"}
+
+
+def _sso_page(target: str) -> HTMLResponse:
+    # The session cookie is SameSite=Strict, so browsers withhold it on the redirect chain that started at
+    # login.microsoftonline.com. A same-origin refresh makes the next request a first-party one.
+    from html import escape
+    return HTMLResponse(f'<!doctype html><meta http-equiv="refresh" content="0;url={escape(target)}">'
+                        f'<title>Signing in</title><p>Signing in… <a href="{escape(target)}">continue</a></p>')
+
+
+@app.get("/api/auth/entra/start")
+async def entra_start(request: Request):
+    if not sso.enabled():
+        raise HTTPException(404)
+    try:
+        url, binding = await sso.start(mcp_oauth.public_url())
+    except (sso.SsoError, httpx.HTTPError) as e:
+        return _sso_page("/?sso_error=" + quote(str(e) or "Entra is unreachable"))
+    resp = RedirectResponse(url, status_code=302)
+    # Lax (not Strict) so it comes back on the top-level redirect from Entra; only valid for this path.
+    resp.set_cookie(sso.FLOW_COOKIE, binding, max_age=600, httponly=True, samesite="lax",
+                    secure=settings.cookie_secure, path="/api/auth/entra")
+    return resp
+
+
+@app.get(sso.CALLBACK_PATH)
+async def entra_callback(request: Request, code: str = "", state: str = "", error: str = "",
+                         error_description: str = ""):
+    if not sso.enabled():
+        raise HTTPException(404)
+    try:
+        if error:
+            raise sso.SsoError("Entra: " + (error_description.splitlines()[0][:200] if error_description else error))
+        u = await sso.finish(mcp_oauth.public_url(), code, state, request.cookies.get(sso.FLOW_COOKIE))
+    except (sso.SsoError, httpx.HTTPError) as e:
+        resp = _sso_page("/?sso_error=" + quote(str(e) or "Entra is unreachable"))
+    else:
+        db.ex("UPDATE users SET last_login=? WHERE id=?", (db.now(), u["id"]))
+        resp = _sso_page("/")
+        resp.set_cookie(COOKIE, create_session(u["id"], "entra"), httponly=True, samesite="strict",
+                        secure=settings.cookie_secure, max_age=settings.session_hours * 3600)
+    resp.delete_cookie(sso.FLOW_COOKIE, path="/api/auth/entra")
+    return resp
+
+
+# ---- two-factor setup
+_mfa_pending: dict[int, str] = {}
+
+
+@app.post("/api/mfa/setup")
+def mfa_setup(user=User):
+    import io
+    import qrcode
+    import qrcode.image.svg
+    secret = new_totp_secret()
+    _mfa_pending[user["id"]] = secret
+    uri = totp_uri(secret, user["username"])
+    buf = io.BytesIO()
+    qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathImage, box_size=8).save(buf)
+    return {"secret": secret, "uri": uri, "qr_svg": buf.getvalue().decode()}
+
+
+class MfaIn(BaseModel):
+    code: str
+    password: str | None = None
+
+
+@app.post("/api/mfa/enable")
+def mfa_enable(body: MfaIn, user=User):
+    secret = _mfa_pending.get(user["id"])
+    if not secret or not verify_totp(secret, body.code):
+        raise HTTPException(400, "That code doesn't match. Check the time on your phone and try again.")
+    db.ex("UPDATE users SET totp_secret_enc=? WHERE id=?", (encrypt(secret), user["id"]))
+    _mfa_pending.pop(user["id"], None)
+    return {"ok": True}
+
+
+@app.post("/api/mfa/disable")
+def mfa_disable(body: MfaIn, user=User):
+    u = db.one("SELECT * FROM users WHERE id=?", (user["id"],))
+    secret = decrypt(u.get("totp_secret_enc"))
+    if not secret or not verify_password(body.password or "", u["pw_hash"]) or not verify_totp(secret, body.code):
+        raise HTTPException(400, "Password or code is wrong")
+    if settings.require_mfa:
+        raise HTTPException(400, "Two-factor sign-in is required on this server (REQUIRE_MFA)")
+    db.ex("UPDATE users SET totp_secret_enc=NULL WHERE id=?", (user["id"],))
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    delete_session(request.cookies.get(COOKIE))
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(request: Request, user=User):
+    # Remember how browsers reach us (behind Caddy this is the public https URL); used for OAuth
+    # redirect URIs and the connect command when PUBLIC_URL isn't set.
+    detected = str(request.base_url).rstrip("/")
+    if detected != db.get_setting("detected_public_url"):
+        db.set_setting("detected_public_url", detected)
+    u = db.one("SELECT totp_secret_enc FROM users WHERE id=?", (user["id"],))
+    return {"username": user["username"], "display_name": user["display_name"] or user["username"],
+            "sso": user["method"] == "entra",
+            "role": user["role"], "must_change_password": bool(user["must_change_password"]),
+            "has_api_key": bool(hatz.api_key), "base_url": settings.hatz_base_url,
+            "mfa_enabled": bool(u and u["totp_secret_enc"]), "require_mfa": settings.require_mfa,
+            "public_url": mcp_oauth.public_url(), "public_url_from_env": bool(settings.public_url)}
+
+
+class PasswordIn(BaseModel):
+    current: str
+    new: str
+
+
+@app.post("/api/password")
+def change_password(body: PasswordIn, request: Request, user=User):
+    u = db.one("SELECT * FROM users WHERE id=?", (user["id"],))
+    if not verify_password(body.current, u["pw_hash"]):
+        raise HTTPException(400, "Current password is wrong")
+    if len(body.new) < 12:
+        raise HTTPException(400, "Use at least 12 characters")
+    if body.new == body.current:
+        raise HTTPException(400, "Choose a password different from the current one")
+    db.ex("UPDATE users SET pw_hash=?, must_change_password=0 WHERE id=?", (hash_password(body.new), user["id"]))
+    delete_user_sessions(user["id"], keep=request.cookies.get(COOKIE))  # sign out everywhere else
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------- users ----
+_USERNAME_OK = __import__("re").compile(r"^[A-Za-z0-9._@-]{2,64}$")
+
+
+def _user_out(u: dict) -> dict:
+    return {"id": u["id"], "username": u["username"], "display_name": u["display_name"] or "", "role": u["role"],
+            "entra_linked": bool(u["entra_oid"]),
+            "disabled": bool(u["disabled"]), "mfa": bool(u["totp_secret_enc"]),
+            "must_change_password": bool(u["must_change_password"]), "last_login": u["last_login"],
+            "created_at": u["created_at"], "created_by": u["created_by"]}
+
+
+def _audit_user_admin(actor: dict, action: str) -> None:
+    db.ex("INSERT INTO audit(ts,username,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?)",
+          (db.now(), actor["username"], "users", action, "admin", 1, 0))
+
+
+def _active_admins(excluding: int | None = None) -> int:
+    return db.one("SELECT count(*) AS n FROM users WHERE role='admin' AND disabled=0 AND id<>?",
+                  (excluding or -1,))["n"]
+
+
+class UserIn(BaseModel):
+    username: str
+    display_name: str = ""
+    role: str = "operator"
+
+
+class UserPatch(BaseModel):
+    display_name: str | None = None
+    role: str | None = None
+    disabled: bool | None = None
+
+
+@app.get("/api/users")
+def list_users(user=Admin):
+    return [_user_out(u) for u in db.q("SELECT * FROM users ORDER BY lower(username)")]
+
+
+@app.post("/api/users")
+def create_user(body: UserIn, user=Admin):
+    name = body.username.strip()
+    if not _USERNAME_OK.match(name):
+        raise HTTPException(400, "Usernames are 2-64 characters: letters, digits, . _ @ -")
+    if body.role not in ROLES:
+        raise HTTPException(400, "Role must be viewer, operator or admin")
+    if db.one("SELECT id FROM users WHERE lower(username)=lower(?)", (name,)):
+        raise HTTPException(400, "That username is taken")
+    pw = temp_password()
+    uid = db.ex("INSERT INTO users(username,pw_hash,role,display_name,must_change_password,created_at,created_by) "
+                "VALUES(?,?,?,?,1,?,?)", (name, hash_password(pw), body.role, body.display_name.strip()[:80] or None,
+                                         db.now(), user["username"]))
+    _audit_user_admin(user, f"created {name} ({body.role})")
+    return {**_user_out(db.one("SELECT * FROM users WHERE id=?", (uid,))), "temporary_password": pw}
+
+
+@app.put("/api/users/{uid}")
+def update_user(uid: int, body: UserPatch, user=Admin):
+    u = db.one("SELECT * FROM users WHERE id=?", (uid,))
+    if not u:
+        raise HTTPException(404)
+    changes = []
+    if body.role is not None and body.role != u["role"]:
+        if body.role not in ROLES:
+            raise HTTPException(400, "Role must be viewer, operator or admin")
+        if u["role"] == "admin" and _active_admins(excluding=uid) == 0:
+            raise HTTPException(400, "There must be at least one active admin")
+        db.ex("UPDATE users SET role=? WHERE id=?", (body.role, uid))
+        changes.append(f"role {u['role']} -> {body.role}")
+    if body.disabled is not None and body.disabled != bool(u["disabled"]):
+        if uid == user["id"]:
+            raise HTTPException(400, "You can't disable your own account")
+        if body.disabled and u["role"] == "admin" and _active_admins(excluding=uid) == 0:
+            raise HTTPException(400, "There must be at least one active admin")
+        db.ex("UPDATE users SET disabled=? WHERE id=?", (int(body.disabled), uid))
+        if body.disabled:
+            delete_user_sessions(uid)
+        changes.append("disabled" if body.disabled else "enabled")
+    if body.display_name is not None:
+        db.ex("UPDATE users SET display_name=? WHERE id=?", (body.display_name.strip()[:80] or None, uid))
+    if changes:
+        _audit_user_admin(user, f"{u['username']}: " + ", ".join(changes))
+    return _user_out(db.one("SELECT * FROM users WHERE id=?", (uid,)))
+
+
+@app.post("/api/users/{uid}/reset-password")
+def reset_user_password(uid: int, user=Admin):
+    u = db.one("SELECT * FROM users WHERE id=?", (uid,))
+    if not u:
+        raise HTTPException(404)
+    pw = temp_password()
+    db.ex("UPDATE users SET pw_hash=?, must_change_password=1 WHERE id=?", (hash_password(pw), uid))
+    delete_user_sessions(uid)
+    _audit_user_admin(user, f"{u['username']}: password reset")
+    return {"temporary_password": pw}
+
+
+@app.post("/api/users/{uid}/reset-mfa")
+def reset_user_mfa(uid: int, user=Admin):
+    u = db.one("SELECT * FROM users WHERE id=?", (uid,))
+    if not u:
+        raise HTTPException(404)
+    db.ex("UPDATE users SET totp_secret_enc=NULL WHERE id=?", (uid,))
+    delete_user_sessions(uid)
+    _audit_user_admin(user, f"{u['username']}: two-factor reset")
+    return {"ok": True}
+
+
+@app.delete("/api/users/{uid}")
+def delete_user(uid: int, user=Admin):
+    u = db.one("SELECT * FROM users WHERE id=?", (uid,))
+    if not u:
+        raise HTTPException(404)
+    if uid == user["id"]:
+        raise HTTPException(400, "You can't delete your own account")
+    if u["role"] == "admin" and _active_admins(excluding=uid) == 0:
+        raise HTTPException(400, "There must be at least one active admin")
+    delete_user_sessions(uid)
+    db.ex("DELETE FROM users WHERE id=?", (uid,))
+    _audit_user_admin(user, f"deleted {u['username']}")
+    return {"ok": True}
+
+# ---------------------------------------------------------------------- models ----
+@app.get("/api/models")
+async def models(refresh: bool = False, user=User):
+    try:
+        return {"models": await hatz.list_models(refresh), "default": cfg("default_model")}
+    except Exception as e:
+        raise HTTPException(502, f"Could not load models from Hatz: {e}")
+
+
+# -------------------------------------------------------------------- settings ----
+SETTING_KEYS = list(DEFAULTS)
+
+
+@app.get("/api/settings")
+def get_settings(user=User):
+    return {**{k: cfg(k) for k in SETTING_KEYS}, "has_api_key": bool(hatz.api_key),
+            "api_key_source": "settings" if db.get_setting("hatz_api_key_override") else ("env" if settings.hatz_api_key else None)}
+
+
+@app.put("/api/settings")
+def put_settings(body: dict[str, Any], user=Admin):
+    for k, v in body.items():
+        if k in SETTING_KEYS:
+            db.set_setting(k, v)
+        elif k == "hatz_api_key":
+            db.set_setting("hatz_api_key_override", encrypt(v.strip()) if v else None)
+    return get_settings(user)
+
+
+# ----------------------------------------------------------------------- hosts ----
+# Servers are remembered after they connect once (name, OS, notes for the agent) but hold no
+# credentials and stay connected only while their PowerShell window is open.
+class HostIn(BaseModel):
+    name: str
+    tags: str = ""
+    notes: str = ""
+    default_mode: str | None = None
+
+
+def _host_out(h: dict) -> dict:
+    keep = ("id", "name", "address", "tags", "notes", "default_mode", "last_seen", "created_at")
+    out = {k: h.get(k) for k in keep}
+    out["last_info"] = json.loads(h["last_info"]) if h.get("last_info") else None
+    out["connected"] = h["id"] in remote.sessions and not remote.sessions[h["id"]].closed.is_set()
+    return out
+
+
+@app.get("/api/hosts")
+def list_hosts(user=User):
+    return [_host_out(h) for h in db.q("SELECT * FROM hosts ORDER BY name")]
+
+
+@app.put("/api/hosts/{hid}")
+def update_host(hid: int, body: HostIn, user=Operator):
+    if body.default_mode and body.default_mode not in MODES:
+        raise HTTPException(400, "bad default_mode")
+    if not db.one("SELECT id FROM hosts WHERE id=?", (hid,)):
+        raise HTTPException(404)
+    try:
+        db.ex("UPDATE hosts SET name=?,tags=?,notes=?,default_mode=? WHERE id=?",
+              (body.name.strip(), body.tags, body.notes, body.default_mode, hid))
+    except Exception:
+        raise HTTPException(400, "That name is already used")
+    return _host_out(db.one("SELECT * FROM hosts WHERE id=?", (hid,)))
+
+
+@app.delete("/api/hosts/{hid}")
+async def delete_host(hid: int, user=Admin):
+    await remote.disconnect(hid, "server removed from Tether")
+    db.ex("DELETE FROM hosts WHERE id=?", (hid,))
+    return {"ok": True}
+
+
+@app.post("/api/hosts/{hid}/disconnect")
+async def disconnect_host(hid: int, user=Operator):
+    await remote.disconnect(hid, f"ended by {user['username']}")
+    return {"ok": True}
+
+
+@app.get("/api/sessions")
+def sessions(user=User):
+    return remote.status()
+
+
+# ----------------------------------------------------------- connect-back sessions ----
+class JoinIn(BaseModel):
+    label: str = ""
+
+
+@app.post("/api/join-codes")
+def new_join_code(body: JoinIn, user=Operator):
+    base = mcp_oauth.public_url()
+    if not base.startswith("https://") and not settings.allow_insecure_agent:
+        raise HTTPException(400, "Set PUBLIC_URL to this server's https:// address (the port-forwarded name) first.")
+    code, exp = enrollment.new_code(user["username"], body.label[:80])
+    url = f"{base}/c/{code}"
+    return {"code": code, "expires_at": exp, "url": url,
+            "command": f"[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '{url}' | iex",
+            "idle_minutes": settings.remote_idle_minutes, "max_hours": settings.session_max_hours}
+
+
+_CONNECT_TEMPLATE = (Path(__file__).parent / "connect.ps1").read_text(encoding="utf-8")
+_code_hits: dict[str, list[float]] = {}
+
+
+@app.get("/c/{code}")
+def connect_script(code: str, request: Request):
+    """Public: hands out the connect script for a valid, unused join code (then the code is spent)."""
+    ip = request.client.host if request.client else "?"
+    hits = [t for t in _code_hits.get(ip, []) if t > time.time() - 300]
+    if len(hits) >= 20:
+        return PlainTextResponse("Too many attempts.", 429)
+    _code_hits[ip] = hits + [time.time()]
+    if len(remote.sessions) >= settings.max_sessions:
+        return PlainTextResponse("Tether has reached its session limit.", 503)
+    token = enrollment.redeem_code(code) if 10 <= len(code) <= 64 else None
+    if not token:
+        return PlainTextResponse("This connect code is invalid, expired or already used. Create a new one in Tether.", 404)
+    script = (_CONNECT_TEMPLATE.replace("__SERVER__", mcp_oauth.public_url())
+              .replace("__TOKEN__", token)
+              .replace("__IDLE__", str(settings.remote_idle_minutes))
+              .replace("$__REQUIRE_ELEVATION__", "$true" if settings.require_elevation else "$false"))
+    return PlainTextResponse(script, headers={"Cache-Control": "no-store"})
+
+
+@app.websocket("/ws/agent")
+async def ws_agent(ws: WebSocket):
+    """Public: the connect script's outbound session. Authenticated by a single-use token."""
+    await ws.accept()
+    peer = ws.client.host if ws.client else "?"
+    try:
+        hello = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=15))
+    except Exception:
+        await ws.close(code=4400)
+        return
+    grant = enrollment.redeem_token(str(hello.get("token", ""))) if hello.get("type") == "hello" else None
+    if not grant:
+        await ws.send_text(json.dumps({"type": "bye", "reason": "invalid or expired token"}))
+        await ws.close(code=4401)
+        return
+    info = {k: (str(v)[:300] if not isinstance(v, bool) else v) for k, v in (hello.get("info") or {}).items()}
+    info["ConnectedFrom"] = peer
+    host = upsert_host(info)
+    if grant.label and host["name"] != grant.label and not db.one("SELECT id FROM hosts WHERE name=?", (grant.label,)):
+        db.ex("UPDATE hosts SET name=? WHERE id=?", (grant.label, host["id"]))
+        host = db.one("SELECT * FROM hosts WHERE id=?", (host["id"],))
+    session = AgentSession(host, ws, info, grant.created_by, peer)
+    await remote.register(session)
+    db.ex("INSERT INTO audit(ts,username,host,tool,command,risk,decision,ok,duration_ms,output) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          (db.now(), grant.created_by, host["name"], "session", "session started", None, "connect", 1, 0,
+           f"from {peer}; {info.get('User')}; elevated={info.get('Elevated')}"))
+    await ws.send_text(json.dumps({"type": "welcome", "name": host["name"], "host_id": host["id"],
+                                   "idle_timeout_minutes": settings.remote_idle_minutes,
+                                   "max_hours": settings.session_max_hours}))
+    reason = "window closed or connection lost"
+    try:
+        while True:
+            msg = json.loads(await ws.receive_text())
+            if msg.get("type") == "result":
+                session.deliver(msg)
+            elif msg.get("type") == "bye":
+                reason = str(msg.get("reason", "ended on the server"))[:200]
+                break
+    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError):
+        pass
+    finally:
+        session.closed.set()
+        remote.unregister(session)
+        db.ex("UPDATE hosts SET last_seen=? WHERE id=?", (db.now(), host["id"]))
+        db.ex("INSERT INTO audit(ts,username,host,tool,command,risk,decision,ok,duration_ms,output) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (db.now(), grant.created_by, host["name"], "session", "session ended", None, "disconnect", 1,
+               int((time.time() - session.connected_at) * 1000), reason))
+
+
+# ------------------------------------------------------------------------- MCP ----
+class McpIn(BaseModel):
+    name: str
+    transport: str = "stdio"
+    command: str | None = None
+    args: list[str] = []
+    env: dict[str, str] | None = None
+    url: str | None = None
+    headers: dict[str, str] | None = None
+    enabled: bool = True
+    auth_type: str = "none"  # none | headers | oauth
+    oauth_client_id: str | None = None  # only for servers without dynamic client registration
+    oauth_client_secret: str | None = None  # write-only; blank keeps the stored one
+    oauth_scope: str | None = None
+
+
+def _validate_mcp(body: McpIn) -> None:
+    if body.transport not in ("stdio", "http"):
+        raise HTTPException(400, "transport must be stdio or http")
+    if body.auth_type not in ("none", "headers", "oauth"):
+        raise HTTPException(400, "auth_type must be none, headers or oauth")
+    if body.auth_type == "oauth" and body.transport != "http":
+        raise HTTPException(400, "OAuth applies to HTTP MCP servers only")
+    if body.transport == "http" and not (body.url or "").startswith(("https://", "http://")):
+        raise HTTPException(400, "Enter the server URL")
+
+
+@app.get("/api/mcp")
+def list_mcp(user=User):
+    status = {s["id"]: s for s in mcp.status()}
+    out = []
+    for r in db.q("SELECT * FROM mcp_servers ORDER BY name"):
+        out.append({"id": r["id"], "name": r["name"], "transport": r["transport"], "command": r["command"],
+                     "args": json.loads(r["args"] or "[]"), "url": r["url"], "enabled": bool(r["enabled"]),
+                     "has_env": bool(r["env_enc"]), "has_headers": bool(r["headers_enc"]),
+                     "auth_type": r["auth_type"], "oauth_scope": r["oauth_scope"],
+                     "oauth_client_id": r["oauth_client_id"], "has_client_secret": bool(r["oauth_client_secret_enc"]),
+                     "oauth": mcp_oauth.auth_summary(r) if r["auth_type"] == "oauth" else None,
+                     **{k: v for k, v in status.get(r["id"], {"status": "stopped", "error": "", "tools": [], "auth_url": ""}).items()
+                        if k in ("status", "error", "tools", "auth_url")}})
+    return out
+
+
+@app.get("/api/mcp/oauth/redirect-uri")
+def mcp_redirect_uri(user=Admin):
+    return {"redirect_uri": mcp_oauth.redirect_uri(), "public_url_from_env": bool(settings.public_url)}
+
+
+@app.post("/api/mcp")
+async def create_mcp(body: McpIn, user=Admin):
+    _validate_mcp(body)
+    sid = db.ex("INSERT INTO mcp_servers(name,transport,command,args,env_enc,url,headers_enc,enabled,created_at,"
+                "auth_type,oauth_client_id,oauth_client_secret_enc,oauth_scope) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (body.name, body.transport, body.command, json.dumps(body.args),
+                 encrypt(json.dumps(body.env)) if body.env else None, body.url,
+                 encrypt(json.dumps(body.headers)) if body.headers else None, int(body.enabled), db.now(),
+                 body.auth_type, body.oauth_client_id or None, encrypt(body.oauth_client_secret),
+                 body.oauth_scope or None))
+    if body.enabled:
+        await mcp.start(sid)
+    return {"id": sid}
+
+
+@app.put("/api/mcp/{sid}")
+async def update_mcp(sid: int, body: McpIn, user=Admin):
+    _validate_mcp(body)
+    r = db.one("SELECT * FROM mcp_servers WHERE id=?", (sid,))
+    if not r:
+        raise HTTPException(404)
+    secret = encrypt(body.oauth_client_secret) if body.oauth_client_secret else r["oauth_client_secret_enc"]
+    if not body.oauth_client_id:
+        secret = None
+    db.ex("UPDATE mcp_servers SET name=?,transport=?,command=?,args=?,env_enc=?,url=?,headers_enc=?,enabled=?,"
+          "auth_type=?,oauth_client_id=?,oauth_client_secret_enc=?,oauth_scope=? WHERE id=?",
+          (body.name, body.transport, body.command, json.dumps(body.args),
+           encrypt(json.dumps(body.env)) if body.env else r["env_enc"], body.url,
+           encrypt(json.dumps(body.headers)) if body.headers else r["headers_enc"], int(body.enabled),
+           body.auth_type, body.oauth_client_id or None, secret, body.oauth_scope or None, sid))
+    # A different server, client or scope invalidates earlier tokens.
+    if (r["url"], r["oauth_client_id"], r["oauth_scope"]) != (body.url, body.oauth_client_id or None, body.oauth_scope or None):
+        mcp_oauth.reset(sid)
+    if body.enabled:
+        await mcp.start(sid)
+    else:
+        await mcp.stop(sid)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{sid}/restart")
+async def restart_mcp(sid: int, user=Admin):
+    st = await mcp.start(sid)
+    return {"status": st.status, "error": st.error, "auth_url": st.auth_url}
+
+
+@app.post("/api/mcp/{sid}/oauth/reset")
+async def reset_mcp_oauth(sid: int, user=Admin):
+    """Sign out: forget tokens and the registered client, then start a fresh sign-in."""
+    await mcp.stop(sid)
+    mcp_oauth.reset(sid)
+    st = await mcp.start(sid)
+    return {"status": st.status, "error": st.error, "auth_url": st.auth_url}
+
+
+@app.get(mcp_oauth.CALLBACK_PATH)
+async def mcp_oauth_callback(state: str = "", code: str | None = None, error: str | None = None,
+                             error_description: str | None = None, iss: str | None = None):
+    # No session check: the provider's redirect is a cross-site navigation, so the SameSite=Strict
+    # cookie isn't sent. The single-use, unguessable `state` is what ties it to a waiting flow.
+    sid, err = mcp_oauth.complete(state, code, error_description or error, iss)
+    name = (db.one("SELECT name FROM mcp_servers WHERE id=?", (sid,)) or {}).get("name", "MCP server") if sid else "MCP server"
+    from html import escape
+    if err:
+        body = f"<h2>Sign-in to {escape(name)} failed</h2><p>{escape(err)}</p>"
+    else:
+        for _ in range(40):  # wait briefly for the token exchange so the page can say it worked
+            st = mcp.servers.get(sid)
+            if st and st.status in ("ready", "error"):
+                break
+            await asyncio.sleep(0.25)
+        st = mcp.servers.get(sid)
+        if st and st.status == "error":
+            body = f"<h2>Sign-in to {escape(name)} failed</h2><p>{escape(st.error)}</p>"
+        else:
+            body = f"<h2>Connected to {escape(name)}</h2><p>You can close this tab.</p><script>setTimeout(()=>window.close(),1500)</script>"
+    return Response(f"<!doctype html><meta charset=utf-8><title>Tether</title><body style='font-family:system-ui;"
+                    f"background:#0b0e15;color:#e5e7eb;display:grid;place-items:center;height:90vh;text-align:center'>"
+                    f"<div>{body}</div>", media_type="text/html")
+
+
+@app.delete("/api/mcp/{sid}")
+async def delete_mcp(sid: int, user=Admin):
+    await mcp.stop(sid)
+    db.ex("DELETE FROM mcp_servers WHERE id=?", (sid,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------- workflows ----
+class WorkflowIn(BaseModel):
+    name: str
+    description: str = ""
+    category: str = "Custom"
+    prompt: str
+    requires_host: bool = True
+    args_hint: str = ""
+    default_mode: str | None = None
+
+
+@app.get("/api/workflows")
+def list_workflows(user=User):
+    return db.q("SELECT * FROM workflows ORDER BY category, name")
+
+
+@app.post("/api/workflows")
+def create_workflow(body: WorkflowIn, user=Admin):
+    slug = "custom-" + "".join(c if c.isalnum() else "-" for c in body.name.lower()).strip("-") + f"-{int(time.time())}"
+    wid = db.ex("INSERT INTO workflows(slug,name,description,category,prompt,requires_host,args_hint,default_mode,builtin) "
+                "VALUES(?,?,?,?,?,?,?,?,0)", (slug, body.name, body.description, body.category, body.prompt,
+                                              int(body.requires_host), body.args_hint, body.default_mode))
+    return {"id": wid}
+
+
+@app.put("/api/workflows/{wid}")
+def update_workflow(wid: int, body: WorkflowIn, user=Admin):
+    db.ex("UPDATE workflows SET name=?,description=?,category=?,prompt=?,requires_host=?,args_hint=?,default_mode=?,builtin=0 "
+          "WHERE id=?", (body.name, body.description, body.category, body.prompt, int(body.requires_host),
+                         body.args_hint, body.default_mode, wid))
+    return {"ok": True}
+
+
+@app.delete("/api/workflows/{wid}")
+def delete_workflow(wid: int, user=Admin):
+    db.ex("DELETE FROM workflows WHERE id=?", (wid,))
+    return {"ok": True}
+
+
+class RunWorkflowIn(BaseModel):
+    host_id: int | None = None
+    args: str = ""
+    model: str | None = None
+    mode: str | None = None
+
+
+@app.post("/api/workflows/{wid}/run")
+def run_workflow(wid: int, body: RunWorkflowIn, user=Operator):
+    wf = db.one("SELECT * FROM workflows WHERE id=?", (wid,))
+    if not wf:
+        raise HTTPException(404)
+    if wf["requires_host"] and not body.host_id:
+        raise HTTPException(400, "This workflow needs a host")
+    host = db.one("SELECT * FROM hosts WHERE id=?", (body.host_id,)) if body.host_id else None
+    mode = body.mode or wf["default_mode"] or (host or {}).get("default_mode") or "approve"
+    title = f"{wf['name']}" + (f" · {host['name']}" if host else "")
+    cid = _new_conversation(title, body.model, mode, body.host_id, user["username"])
+    runners.get(cid).submit(workflows.render(wf, body.args), user["username"])
+    return {"conversation_id": cid}
+
+
+# --------------------------------------------------------------- conversations ----
+class ConvIn(BaseModel):
+    title: str | None = None
+    model: str | None = None
+    mode: str | None = None
+    host_id: int | None = None
+
+
+def _new_conversation(title: str | None, model: str | None, mode: str | None, host_id: int | None,
+                      created_by: str | None = None) -> int:
+    if mode and mode not in MODES:
+        raise HTTPException(400, "bad mode")
+    host = db.one("SELECT * FROM hosts WHERE id=?", (host_id,)) if host_id else None
+    return db.ex("INSERT INTO conversations(title,model,mode,host_id,created_at,updated_at,created_by) "
+                 "VALUES(?,?,?,?,?,?,?)",
+                 (title or "New conversation", model or cfg("default_model"),
+                  mode or (host or {}).get("default_mode") or "approve", host_id, db.now(), db.now(), created_by))
+
+
+@app.get("/api/conversations")
+def list_conversations(user=User):
+    rows = db.q("SELECT c.*, h.name AS host_name FROM conversations c LEFT JOIN hosts h ON h.id=c.host_id "
+                "ORDER BY c.updated_at DESC LIMIT 300")
+    for r in rows:
+        r["running"] = runners.runners.get(r["id"]).running if r["id"] in runners.runners else False
+    return rows
+
+
+@app.post("/api/conversations")
+def create_conversation(body: ConvIn, user=Operator):
+    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user["username"])
+    return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+
+
+@app.get("/api/conversations/{cid}")
+def get_conversation(cid: int, user=User):
+    c = db.one("SELECT c.*, h.name AS host_name FROM conversations c LEFT JOIN hosts h ON h.id=c.host_id WHERE c.id=?", (cid,))
+    if not c:
+        raise HTTPException(404)
+    msgs = db.q("SELECT id, role, content, meta, created_at FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
+    for m in msgs:
+        m["content"] = json.loads(m["content"])
+        m["meta"] = json.loads(m["meta"] or "{}")
+    return {**c, "messages": msgs}
+
+
+@app.patch("/api/conversations/{cid}")
+def patch_conversation(cid: int, body: ConvIn, user=Operator):
+    fields = body.model_dump(exclude_unset=True)
+    if "mode" in fields and fields["mode"] not in MODES:
+        raise HTTPException(400, "bad mode")
+    for k, v in fields.items():
+        db.ex(f"UPDATE conversations SET {k}=? WHERE id=?", (v, cid))  # k is from a fixed model
+    r = runners.runners.get(cid)
+    if r:
+        r.emit({"type": "conversation_updated", **fields})
+    return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+
+
+@app.delete("/api/conversations/{cid}")
+async def delete_conversation(cid: int, user=Operator):
+    c = db.one("SELECT created_by FROM conversations WHERE id=?", (cid,))
+    if c and c["created_by"] and c["created_by"] != user["username"] and not has_role(user, "admin"):
+        raise HTTPException(403, "Only the owner or an admin can delete this conversation")
+    r = runners.runners.get(cid)
+    if r:
+        await r.stop()
+        runners.drop(cid)
+    db.ex("DELETE FROM messages WHERE conversation_id=?", (cid,))
+    db.ex("DELETE FROM conversations WHERE id=?", (cid,))
+    return {"ok": True}
+
+
+@app.websocket("/ws/conversations/{cid}")
+async def ws_conversation(ws: WebSocket, cid: int):
+    user = ws_user(ws)
+    if not user or not _origin_ok(ws) or not db.one("SELECT id FROM conversations WHERE id=?", (cid,)):
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+    runner = runners.get(cid)
+    q: asyncio.Queue = asyncio.Queue()
+    runner.subscribers.add(q)
+    await ws.send_json(runner.snapshot())
+
+    async def pump():
+        while True:
+            await ws.send_json(await q.get())
+
+    pump_task = asyncio.create_task(pump())
+    try:
+        while True:
+            msg = await ws.receive_json()
+            t = msg.get("type")
+            try:
+                if t in ("user_message", "approval", "stop") and not has_role(user, "operator"):
+                    await ws.send_json({"type": "error", "message": "Your account is view-only."})
+                    continue
+                if t == "user_message" and msg.get("text", "").strip():
+                    runner.submit(msg["text"], user["username"])
+                elif t == "approval":
+                    runner.resolve_approval(msg["approval_id"], {
+                        "decision": msg.get("decision", "deny"), "feedback": msg.get("feedback"),
+                        "edited_command": msg.get("edited_command"), "by": user["username"]})
+                elif t == "stop":
+                    await runner.stop()
+            except Exception as e:
+                await ws.send_json({"type": "error", "message": str(e)})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        pump_task.cancel()
+        runner.subscribers.discard(q)
+
+
+# --------------------------------------------------------------------- console ----
+@app.websocket("/ws/console/{hid}")
+async def ws_console(ws: WebSocket, hid: int):
+    """Direct interactive shell for the engineer. Commands typed here are audited but need no approval."""
+    user = ws_user(ws)
+    host = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
+    if not user or not host or not _origin_ok(ws) or not has_role(user, "operator"):
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+
+    async def send_status():
+        try:
+            s = remote.get(hid)
+            await ws.send_json({"type": "status", "state": "connected", "host": host["name"], "info": s.info})
+        except ConnectionError as e:
+            await ws.send_json({"type": "status", "state": "error", "host": host["name"], "error": str(e)})
+
+    await send_status()
+    cancel = asyncio.Event()
+    running: asyncio.Task | None = None
+
+    async def run(cmd: str):
+        started = time.time()
+        res = await remote.run(hid, cmd, timeout=int(cfg("command_timeout")), cancel=cancel, by=f"{user['username']} (console)")
+        db.ex("INSERT INTO audit(ts,username,conversation_id,host,tool,command,risk,decision,ok,duration_ms,output) "
+              "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (db.now(), user["username"], None, host["name"], "console", cmd,
+                                                 None, "user", int(res.ok), int((time.time() - started) * 1000),
+                                                 res.output[:20000]))
+        await ws.send_json({"type": "result", **res.as_dict()})
+
+    try:
+        while True:
+            msg = await ws.receive_json()
+            if msg.get("type") == "exec":
+                if running and not running.done():
+                    await ws.send_json({"type": "error", "message": "A command is still running"})
+                    continue
+                cancel = asyncio.Event()
+                running = asyncio.create_task(run(msg.get("command", "")))
+            elif msg.get("type") == "cancel":
+                cancel.set()
+            elif msg.get("type") == "status":
+                await send_status()
+    except WebSocketDisconnect:
+        cancel.set()
+
+
+# ----------------------------------------------------------------- audit/stats ----
+@app.get("/api/audit")
+def audit(host: str | None = None, tool: str | None = None, decision: str | None = None, q: str | None = None,
+          limit: int = 200, offset: int = 0, user=User):
+    where, params = [], []
+    if host:
+        where.append("host=?"); params.append(host)
+    if tool:
+        where.append("tool=?"); params.append(tool)
+    if decision:
+        where.append("decision LIKE ?"); params.append(f"%{decision}%")
+    if q:
+        where.append("(command LIKE ? OR output LIKE ?)"); params += [f"%{q}%", f"%{q}%"]
+    sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY ts DESC LIMIT ? OFFSET ?"
+    return db.q(sql, params + [min(limit, 1000), offset])
+
+
+@app.get("/api/stats")
+def stats(days: int = 30, user=User):
+    since = time.time() - days * 86400
+    day = "strftime('%Y-%m-%d', ts, 'unixepoch')"
+    return {
+        "tokens_by_day": db.q(f"SELECT {day} AS day, SUM(input_tokens) AS input, SUM(output_tokens) AS output "
+                              "FROM usage WHERE ts>? GROUP BY day ORDER BY day", (since,)),
+        "tokens_by_model": db.q("SELECT model, SUM(input_tokens)+SUM(output_tokens) AS tokens, COUNT(*) AS calls "
+                                "FROM usage WHERE ts>? GROUP BY model ORDER BY tokens DESC", (since,)),
+        "commands_by_day": db.q(f"SELECT {day} AS day, SUM(ok=1) AS ok, SUM(ok=0) AS failed FROM audit WHERE ts>? "
+                                "GROUP BY day ORDER BY day", (since,)),
+        "commands_by_host": db.q("SELECT COALESCE(host,'-') AS host, COUNT(*) AS commands FROM audit WHERE ts>? "
+                                 "GROUP BY host ORDER BY commands DESC LIMIT 15", (since,)),
+        "decisions": db.q("SELECT decision, COUNT(*) AS count FROM audit WHERE ts>? GROUP BY decision "
+                          "ORDER BY count DESC", (since,)),
+        "risk": db.q("SELECT COALESCE(risk,'user') AS risk, COUNT(*) AS count FROM audit WHERE ts>? GROUP BY risk", (since,)),
+        "totals": {
+            "hosts": db.one("SELECT COUNT(*) AS n FROM hosts")["n"],
+            "conversations": db.one("SELECT COUNT(*) AS n FROM conversations WHERE created_at>?", (since,))["n"],
+            "commands": db.one("SELECT COUNT(*) AS n FROM audit WHERE ts>?", (since,))["n"],
+            "tokens": db.one("SELECT COALESCE(SUM(input_tokens+output_tokens),0) AS n FROM usage WHERE ts>?", (since,))["n"],
+            "active_sessions": len(remote.sessions),
+            "mcp_tools": len(mcp.all_tools()),
+        },
+        "recent": db.q("SELECT id, ts, host, tool, command, decision, ok, duration_ms FROM audit ORDER BY ts DESC LIMIT 12"),
+    }
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- static SPA ----
+if settings.static_dir.exists():
+    app.mount("/assets", StaticFiles(directory=settings.static_dir / "assets"), name="assets")
+
+    @app.get("/{path:path}")
+    def spa(path: str):
+        f = settings.static_dir / path
+        if path and f.is_file() and settings.static_dir in f.resolve().parents:
+            return FileResponse(f)
+        return FileResponse(settings.static_dir / "index.html")

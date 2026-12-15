@@ -1,0 +1,194 @@
+# Tether remote session. Served by Tether with a single-use token filled in.
+# Lets the Tether instance below run PowerShell in THIS window's session only:
+#   - commands and results are shown here and logged to %ProgramData%\Tether\sessions
+#   - ends after __IDLE__ minutes without commands, when this window closes, or on Ctrl+C
+& {
+    $Server = '__SERVER__'
+    $Token = '__TOKEN__'
+    $IdleMinutes = __IDLE__
+    $RequireElevation = $__REQUIRE_ELEVATION__
+    $MaxOutput = 200000
+
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+
+    function Write-Line($text, $color = 'Gray') { Write-Host $text -ForegroundColor $color }
+    $onWindows = $PSVersionTable.PSEdition -ne 'Core' -or $IsWindows
+
+    # ---- elevation -------------------------------------------------------------------
+    $elevated = $false
+    if ($onWindows) {
+        $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        $elevated = $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } else {
+        $elevated = ((id -u) -eq 0)
+    }
+    if ($RequireElevation -and -not $elevated) {
+        Write-Line 'Tether: run this from an elevated PowerShell window (Run as administrator).' Red
+        return
+    }
+
+    # ---- local log -------------------------------------------------------------------
+    $logDir = if ($onWindows) { Join-Path $env:ProgramData 'Tether\sessions' } else { '/var/log/tether' }
+    try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } catch { $logDir = [IO.Path]::GetTempPath() }
+    $logFile = Join-Path $logDir ("session-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+    function Write-Log($text) { try { Add-Content -Path $logFile -Value ("[{0:s}] {1}" -f (Get-Date), $text) -Encoding UTF8 } catch { } }
+
+    # ---- system info -----------------------------------------------------------------
+    $info = [ordered]@{
+        ComputerName = [Environment]::MachineName; User = (whoami); Elevated = $elevated
+        PSVersion = $PSVersionTable.PSVersion.ToString(); PSEdition = $PSVersionTable.PSEdition
+    }
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem; $cs = Get-CimInstance Win32_ComputerSystem
+        $info.OS = $os.Caption; $info.Version = $os.Version; $info.LastBoot = $os.LastBootUpTime.ToString('s')
+        $info.Domain = $cs.Domain; $info.Model = $cs.Model
+        $info.IPs = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object IPAddress) -join ', '
+    } catch { $info.OS = [Environment]::OSVersion.VersionString }
+
+    # ---- persistent runspace: state survives between commands --------------------------
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $wrap = @'
+param($__hzCmd)
+$global:__hzN = 0
+$global:LASTEXITCODE = $null
+try {
+    . ([scriptblock]::Create($__hzCmd)) *>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { $global:__hzN++ }; $_ } | Out-String -Width 220
+} catch { $global:__hzN++; $_ | Out-String -Width 220 }
+'@
+
+    # ---- websocket ---------------------------------------------------------------------
+    $ws = New-Object System.Net.WebSockets.ClientWebSocket
+    $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+    $none = [Threading.CancellationToken]::None
+    $wsUri = [Uri](($Server -replace '^http', 'ws') + '/ws/agent')
+    $buf = New-Object byte[] 65536
+    $ms = New-Object IO.MemoryStream
+    $script:recv = $null
+    $queue = New-Object System.Collections.Queue
+
+    function Send-Json($obj) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress -Depth 5))
+        $seg = New-Object 'ArraySegment[byte]' -ArgumentList @(, $bytes)
+        $ws.SendAsync($seg, [Net.WebSockets.WebSocketMessageType]::Text, $true, $none).Wait()
+    }
+    function Start-Receive {
+        $seg = New-Object 'ArraySegment[byte]' -ArgumentList @(, $buf)
+        $script:recv = $ws.ReceiveAsync($seg, $none)
+    }
+    function Read-Message {
+        # Returns a parsed message if a complete one has arrived, else $null. Never blocks.
+        if (-not $script:recv.IsCompleted) { return $null }
+        $r = $script:recv.Result
+        if ($r.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { throw 'The Tether server closed the session.' }
+        $ms.Write($buf, 0, $r.Count)
+        Start-Receive
+        if (-not $r.EndOfMessage) { return $null }
+        $text = [Text.Encoding]::UTF8.GetString($ms.ToArray()); $ms.SetLength(0)
+        return ($text | ConvertFrom-Json)
+    }
+
+    function Invoke-Remote($msg) {
+        $by = if ($msg.by) { $msg.by } else { 'Tether' }
+        Write-Host ("[{0:HH:mm:ss}] {1} > " -f (Get-Date), $by) -ForegroundColor Cyan -NoNewline
+        Write-Host $msg.command -ForegroundColor White
+        Write-Log "$by > $($msg.command)"
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($wrap, $false).AddArgument([string]$msg.command)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $h = $ps.BeginInvoke()
+        $cancelled = $false; $timedOut = $false
+        $timeout = if ($msg.timeout) { [int]$msg.timeout } else { 300 }
+        while (-not $h.IsCompleted) {
+            $m = Read-Message
+            if ($m) {
+                if ($m.type -eq 'cancel' -and $m.id -eq $msg.id) { $cancelled = $true }
+                else { $queue.Enqueue($m) }
+            }
+            if (-not $cancelled -and $sw.Elapsed.TotalSeconds -gt $timeout) { $timedOut = $true }
+            if ($cancelled -or $timedOut) { try { $ps.Stop() } catch { }; break }
+            Start-Sleep -Milliseconds 50
+        }
+        $out = ''
+        try { $out = (@($ps.EndInvoke($h)) -join '') } catch { if (-not ($cancelled -or $timedOut)) { $out = $_.Exception.Message } }
+        $n = 0; $exit = $null
+        try { $n = [int]$rs.SessionStateProxy.GetVariable('__hzN'); $exit = $rs.SessionStateProxy.GetVariable('LASTEXITCODE') } catch { }
+        foreach ($e in $ps.Streams.Error) { $out += "`n" + ($e | Out-String); $n++ }
+        $ps.Dispose()
+        if ($out.Length -gt $MaxOutput) { $out = $out.Substring(0, $MaxOutput / 2) + "`n...[truncated]...`n" + $out.Substring($out.Length - $MaxOutput / 2) }
+        $lines = @($out.TrimEnd() -split "`r?`n")
+        $shown = $lines | Select-Object -First 12
+        foreach ($l in $shown) { Write-Host "    $l" -ForegroundColor DarkGray }
+        if ($lines.Count -gt 12) { Write-Host ("    ... {0} more lines" -f ($lines.Count - 12)) -ForegroundColor DarkGray }
+        $status = if ($timedOut) { 'timed out' } elseif ($cancelled) { 'cancelled' } elseif ($n -gt 0) { "$n error(s)" } else { 'ok' }
+        Write-Host ("    [{0}, {1:N1}s]" -f $status, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+        Write-Log ("result: {0}`n{1}" -f $status, ($out.Substring(0, [Math]::Min($out.Length, 4000))))
+        Send-Json @{ type = 'result'; id = $msg.id; output = $out; error_count = $n; exit_code = $exit
+                     duration_ms = [int]$sw.Elapsed.TotalMilliseconds; timed_out = $timedOut; cancelled = $cancelled }
+    }
+
+    $endReason = 'ended'
+    try {
+        Write-Line "Connecting to $Server ..." DarkGray
+        $ws.ConnectAsync($wsUri, $none).Wait()
+        Start-Receive
+        Send-Json @{ type = 'hello'; token = $Token; info = $info }
+
+        $deadline = (Get-Date).AddSeconds(20); $welcome = $null
+        while (-not $welcome -and (Get-Date) -lt $deadline) {
+            $m = Read-Message
+            if ($m -and $m.type -eq 'welcome') { $welcome = $m }
+            elseif ($m -and $m.type -eq 'bye') { throw "Rejected: $($m.reason)" }
+            else { Start-Sleep -Milliseconds 100 }
+        }
+        if (-not $welcome) { throw 'No answer from the Tether server.' }
+        if ($welcome.idle_timeout_minutes) { $IdleMinutes = [int]$welcome.idle_timeout_minutes }
+
+        try { $Host.UI.RawUI.WindowTitle = "Tether session - $Server (Ctrl+C to end)" } catch { }
+        Write-Line ''
+        Write-Line "  Connected to Tether as '$($welcome.name)'." Green
+        Write-Line "  Commands sent from $Server run in this window with your rights." Yellow
+        Write-Line "  The session ends after $IdleMinutes min idle, when you close this window, or with Ctrl+C." Yellow
+        Write-Line "  Log: $logFile" DarkGray
+        Write-Line ''
+        Write-Log "connected to $Server as $($welcome.name)"
+
+        $lastActivity = Get-Date
+        $warned = $false
+        while ($ws.State -eq [Net.WebSockets.WebSocketState]::Open) {
+            $m = if ($queue.Count) { $queue.Dequeue() } else { Read-Message }
+            if ($m) {
+                switch ($m.type) {
+                    'exec' { Invoke-Remote $m; $lastActivity = Get-Date; $warned = $false }
+                    'bye' { $endReason = "closed by server: $($m.reason)"; break }
+                }
+                if ($m.type -eq 'bye') { break }
+                continue
+            }
+            $idle = ((Get-Date) - $lastActivity).TotalMinutes
+            if (-not $warned -and $idle -ge ($IdleMinutes - 5) -and $IdleMinutes -gt 5) {
+                Write-Line ("  No commands for {0:N0} min. The session closes in 5 min if nothing runs." -f $idle) Yellow; $warned = $true
+            }
+            if ($idle -ge $IdleMinutes) {
+                $endReason = "idle for $IdleMinutes minutes"
+                try { Send-Json @{ type = 'bye'; reason = 'idle timeout' } } catch { }
+                break
+            }
+            Start-Sleep -Milliseconds 150
+        }
+    } catch {
+        $endReason = $_.Exception.GetBaseException().Message
+        Write-Line "  $endReason" Red
+    } finally {
+        try { if ($ws.State -eq [Net.WebSockets.WebSocketState]::Open) {
+                $ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'bye', $none).Wait(2000) | Out-Null } } catch { }
+        $ws.Dispose(); $rs.Close(); $rs.Dispose()
+        Write-Log "session ended: $endReason"
+        try { $Host.UI.RawUI.WindowTitle = 'Windows PowerShell' } catch { }
+        Write-Line "Tether session ended ($endReason). Nothing stays running on this computer." Green
+    }
+}

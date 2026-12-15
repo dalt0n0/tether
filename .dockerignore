@@ -1,0 +1,13 @@
+.env
+.env.*
+tls
+**/node_modules
+**/data
+**/data-dev
+backend/static
+backend/tests
+frontend/dist
+**/__pycache__
+.git
+.github
+*.tar.gz

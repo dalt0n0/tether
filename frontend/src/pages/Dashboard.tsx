@@ -1,0 +1,75 @@
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { api, fmtTime } from "../api";
+import Chart from "../components/Chart";
+
+export default function Dashboard() {
+  const [days, setDays] = useState(30);
+  const [s, setS] = useState<any>(null);
+  const [sessions, setSessions] = useState<any[]>([]);
+  useEffect(() => {
+    api(`/api/stats?days=${days}`).then(setS);
+    api("/api/sessions").then(setSessions);
+    const t = setInterval(() => api("/api/sessions").then(setSessions), 10000);
+    return () => clearInterval(t);
+  }, [days]);
+  if (!s) return <div className="page muted">Loading…</div>;
+  const T = s.totals;
+  const tiles = [
+    ["Hosts", T.hosts], ["Open sessions", T.active_sessions], ["Conversations", T.conversations],
+    ["Commands run", T.commands], ["Tokens", T.tokens.toLocaleString()], ["MCP tools", T.mcp_tools],
+  ];
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1>Dashboard</h1>
+        <span className="grow" />
+        <div className="seg">
+          {[7, 30, 90].map((d) => <button key={d} className={d === days ? "on" : ""} onClick={() => setDays(d)}>{d}d</button>)}
+        </div>
+      </div>
+      <div className="tiles">
+        {tiles.map(([k, v]) => (
+          <div key={k} className="tile"><div className="tile-v">{v}</div><div className="tile-k">{k}</div></div>
+        ))}
+      </div>
+      <div className="dash-grid">
+        <Chart spec={{ type: "area", title: "Tokens per day", data: s.tokens_by_day, x_key: "day", y_keys: ["input", "output"], stacked: true }} />
+        <Chart spec={{ type: "bar", title: "Commands per day", data: s.commands_by_day, x_key: "day", y_keys: ["ok", "failed"], stacked: true }} />
+        <Chart spec={{ type: "pie", title: "Tokens by model", data: s.tokens_by_model, x_key: "model", y_keys: ["tokens"] }} />
+        <Chart spec={{ type: "hbar", title: "Commands by host", data: s.commands_by_host, x_key: "host", y_keys: ["commands"] }} />
+        <Chart spec={{ type: "pie", title: "Approval decisions", data: s.decisions, x_key: "decision", y_keys: ["count"] }} />
+        <div className="chart-card">
+          <div className="chart-title">Live sessions</div>
+          {!sessions.length && <div className="muted small">No open remote sessions.</div>}
+          {sessions.map((x) => (
+            <div key={x.host_id} className="row gap sess">
+              <span className={"status-dot on" + (x.busy ? " busy" : "")} />
+              <b>{x.name}</b>
+              <span className="muted small grow">{x.info?.OS}</span>
+              <span className="muted small">idle since {fmtTime(x.last_used)}</span>
+              <Link className="btn ghost small" to={`/console/${x.host_id}`}>Console</Link>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="chart-card">
+        <div className="chart-title">Recent activity</div>
+        <table className="table">
+          <tbody>
+            {s.recent.map((r: any) => (
+              <tr key={r.id}>
+                <td className="nowrap small">{fmtTime(r.ts)}</td>
+                <td>{r.host}</td>
+                <td className="cmd-cell"><code>{(r.command || "").slice(0, 120)}</code></td>
+                <td className="small">{r.decision}</td>
+                <td>{r.ok ? <span className="pill green">ok</span> : <span className="pill red">fail</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!s.recent.length && <div className="muted small">Nothing yet.</div>}
+      </div>
+    </div>
+  );
+}
