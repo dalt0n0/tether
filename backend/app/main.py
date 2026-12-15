@@ -47,7 +47,7 @@ Operator = Depends(require_role("operator"))  # may run things
 Admin = Depends(require_role("admin"))        # may change configuration and accounts
 
 # Paths reachable from the internet (the port-forwarded side). Everything else is admin-only.
-PUBLIC_PREFIXES = ("/c/", "/ws/agent", mcp_oauth.CALLBACK_PATH, "/api/health")
+PUBLIC_PREFIXES = ("/c/", "/ws/agent", mcp_oauth.CALLBACK_PATH, mcp_oauth.CLIENT_METADATA_PATH, "/api/health")
 _ADMIN_NETS = settings.admin_networks()
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -89,11 +89,13 @@ class GuardMiddleware:
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
                 h = message.setdefault("headers", [])
+                present = {bytes(k).lower() for k, _ in h}
                 for k, v in (("x-content-type-options", "nosniff"), ("x-frame-options", "DENY"),
                              ("referrer-policy", "no-referrer"), ("content-security-policy", CSP),
                              ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
                              ("cache-control", "no-store")):
-                    h.append((k.encode(), v.encode()))
+                    if k.encode() not in present:  # a route's own header (e.g. Cache-Control) wins
+                        h.append((k.encode(), v.encode()))
             await send(message)
 
         return await self.app(scope, receive, send_with_headers)
@@ -682,6 +684,14 @@ async def reset_mcp_oauth(sid: int, user=Admin):
     mcp_oauth.reset(sid)
     st = await mcp.start(sid)
     return {"status": st.status, "error": st.error, "auth_url": st.auth_url}
+
+
+@app.get(mcp_oauth.CLIENT_METADATA_PATH)
+def mcp_client_metadata():
+    # Public: authorization servers fetch it to learn Tether's redirect URI. Contains no secrets.
+    if not mcp_oauth.client_metadata_url():
+        raise HTTPException(404)
+    return JSONResponse(mcp_oauth.client_metadata_document(), headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.get(mcp_oauth.CALLBACK_PATH)

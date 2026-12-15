@@ -29,10 +29,10 @@
 
 	# The only paths reachable from the internet:
 	#   /c/<code>   one-time connect script      /ws/agent   the server's outbound session
-	#   OAuth callback for MCP sign-in           /api/health
+	#   OAuth callback + client metadata for MCP sign-in           /api/health
 	# Everything else (the web UI and its API) only from your own networks / VPN.
 	@admin_denied {
-		not path /c/* /ws/agent /api/mcp/oauth/callback /api/health
+		not path /c/* /ws/agent /api/mcp/oauth/callback /api/mcp/oauth/client.json /api/health
 		not remote_ip {$ADMIN_ALLOWED_CIDRS}
 	}
 	respond @admin_denied 404

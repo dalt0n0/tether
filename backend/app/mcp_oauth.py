@@ -28,6 +28,9 @@ from .security import decrypt, encrypt
 from .settings import settings
 
 CALLBACK_PATH = "/api/mcp/oauth/callback"
+# Client ID Metadata Document (CIMD): this URL *is* Tether's client_id at authorization servers that
+# support it (Inforcer, and the MCP spec going forward), instead of dynamic client registration.
+CLIENT_METADATA_PATH = "/api/mcp/oauth/client.json"
 SIGN_IN_TIMEOUT = 900  # seconds the flow waits for the user to finish signing in
 
 # state -> (server id, future resolved by the callback endpoint)
@@ -40,6 +43,17 @@ def public_url() -> str:
 
 def redirect_uri() -> str:
     return public_url() + CALLBACK_PATH
+
+
+def client_metadata_url() -> str | None:
+    """Only usable when the authorization server can fetch it: a public https PUBLIC_URL."""
+    return settings.public_url + CLIENT_METADATA_PATH if settings.public_url.startswith("https://") else None
+
+
+def client_metadata_document() -> dict:
+    return {"client_id": client_metadata_url(), "client_name": "Tether", "client_uri": settings.public_url,
+            "redirect_uris": [redirect_uri()], "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"], "token_endpoint_auth_method": "none"}
 
 
 class DbTokenStorage:
@@ -134,8 +148,10 @@ def build_provider(row: dict, on_sign_in_needed: Callable[[str], None]) -> OAuth
     metadata = OAuthClientMetadata(
         client_name="Tether", redirect_uris=[redirect_uri()], grant_types=["authorization_code", "refresh_token"],
         response_types=["code"], token_endpoint_auth_method="none", scope=row.get("oauth_scope") or None)
+    # A pre-registered client ID (stored) wins; otherwise CIMD where the server supports it, else DCR.
     return OAuthClientProvider(server_url=row["url"], client_metadata=metadata, storage=storage,
-                               redirect_handler=redirect_handler, callback_handler=callback_handler)
+                               redirect_handler=redirect_handler, callback_handler=callback_handler,
+                               client_metadata_url=client_metadata_url())
 
 
 def complete(state: str, code: str | None, error: str | None, iss: str | None) -> tuple[int | None, str | None]:

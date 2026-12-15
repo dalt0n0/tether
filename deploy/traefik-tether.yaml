@@ -7,7 +7,7 @@ http:
   routers:
     # Internet-facing: only what a server needs to connect back.
     tether-public:
-      rule: "Host(`tether.example.com`) && (PathPrefix(`/c/`) || Path(`/ws/agent`) || Path(`/api/mcp/oauth/callback`) || Path(`/api/health`))"
+      rule: "Host(`tether.example.com`) && (PathPrefix(`/c/`) || Path(`/ws/agent`) || Path(`/api/mcp/oauth/callback`) || Path(`/api/mcp/oauth/client.json`) || Path(`/api/health`))"
       entrypoints:
         - websecure
       tls: {}
