@@ -74,7 +74,7 @@ export default function SettingsPage() {
           <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste a key to override HATZ_API_KEY (stored encrypted in the database)" />
         </label>
         <label>Default model<ModelSelect value={s.default_model || "sonnet"} onChange={(m) => setS({ ...s, default_model: m })} /></label>
-        <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow the Hatz web search tool</label>
+        <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow the Hatz web search tool (off in each chat until turned on there)</label>
       </div>
       <div className="card">
         <h3>Safety</h3>

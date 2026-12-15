@@ -274,6 +274,11 @@ export default function Chat() {
             <option value="">No host attached</option>
             {hosts.map((h) => <option key={h.id} value={h.id}>{h.name}{h.connected ? " ● connected" : " (not connected)"}</option>)}
           </select>
+          <button className={`btn small ${conv?.web_search ? "" : "ghost"}`} aria-pressed={!!conv?.web_search}
+            title="Let the agent search the web in this chat. Off by default: with it on, models tend to search on every reply."
+            onClick={() => (conv ? patch({ web_search: !conv.web_search }) : newChat({ web_search: true }))}>
+            Web search {conv?.web_search ? "on" : "off"}
+          </button>
           </fieldset>
           {conv?.host_id && canRun && <Link className="btn ghost small" to={`/console/${conv.host_id}`}>Open console</Link>}
         </div>

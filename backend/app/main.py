@@ -840,6 +840,7 @@ class ConvIn(BaseModel):
     model: str | None = None
     mode: str | None = None
     host_id: int | None = None
+    web_search: bool | None = None
 
 
 def _new_conversation(title: str | None, model: str | None, mode: str | None, host_id: int | None,
@@ -865,6 +866,8 @@ def list_conversations(user=User):
 @app.post("/api/conversations")
 def create_conversation(body: ConvIn, user=Operator):
     cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user["username"])
+    if body.web_search:
+        db.ex("UPDATE conversations SET web_search=1 WHERE id=?", (cid,))
     return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
 
 
@@ -885,6 +888,8 @@ def patch_conversation(cid: int, body: ConvIn, user=Operator):
     fields = body.model_dump(exclude_unset=True)
     if "mode" in fields and fields["mode"] not in MODES:
         raise HTTPException(400, "bad mode")
+    if "web_search" in fields:
+        fields["web_search"] = 1 if fields["web_search"] else 0
     for k, v in fields.items():
         db.ex(f"UPDATE conversations SET {k}=? WHERE id=?", (v, cid))  # k is from a fixed model
     r = runners.runners.get(cid)

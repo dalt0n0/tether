@@ -82,6 +82,8 @@ MIGRATIONS = [
     ("conversations", "created_by", "TEXT"),
     ("users", "entra_oid", "TEXT"),
     ("sessions", "method", "TEXT NOT NULL DEFAULT 'password'"),
+    # Hatz models search on almost every turn whenever the tool is offered, so it is opt-in per chat.
+    ("conversations", "web_search", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 

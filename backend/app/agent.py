@@ -349,7 +349,7 @@ class ConversationRunner:
             "- Prefer one well-built command over many tiny ones, but do not chain unrelated risky changes together.",
             "- If a command is denied, do not retry it in another form; ask or propose alternatives.",
             "- Use render_chart for numeric comparisons and tables of findings.",
-            "- Web search and fetch_url are for facts you can't get from the server or already know: an unfamiliar "
+            "- Web search (when this chat has it) and fetch_url are for facts you can't get from the server or already know: an unfamiliar "
             "error code or event ID, a specific KB article or vendor advisory, a recent CVE or product change. "
             "Do not search for general Windows/PowerShell knowledge, for anything the server itself can tell you, "
             "or to double-check things you are confident about. Gather local evidence first; search at most once or "
@@ -361,13 +361,15 @@ class ConversationRunner:
             lines.append(extra)
         return "\n".join(lines)
 
-    def _tool_specs(self) -> list[dict]:
+    def _tool_specs(self, conv: dict) -> list[dict]:
         specs = list(BUILTIN_TOOLS)
         for st, t in mcp.all_tools():
             specs.append({"name": mcp_tool_name(st.name, t.name),
                           "description": f"[MCP:{st.name}] {(t.description or '')[:1000]}",
                           "input_schema": t.input_schema or {"type": "object", "properties": {}}})
-        if cfg("enable_web_search"):
+        # Offered only in chats where the engineer switched it on: when the tool is present, Hatz models
+        # search on nearly every reply whatever the system prompt says.
+        if cfg("enable_web_search") and conv.get("web_search"):
             specs.append({"type": "web_search_20250305", "name": "web_search",
                           "max_uses": max(1, min(10, int(cfg("web_search_max_uses") or 2)))})
         return specs
@@ -423,7 +425,7 @@ class ConversationRunner:
 
     async def _call_model(self, conv: dict):
         kwargs = dict(model=conv["model"], max_tokens=settings.max_tokens, system=self._system_prompt(conv),
-                      messages=self._context_messages(conv), tools=self._tool_specs())
+                      messages=self._context_messages(conv), tools=self._tool_specs(conv))
         self.emit({"type": "model_start", "model": conv["model"]})
         streamed = False
         try:
