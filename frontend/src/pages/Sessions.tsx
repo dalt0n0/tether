@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { api, fmtDur, fmtTime, Host, LiveSession, Mode } from "../api";
+import { api, fmtDur, LiveSession } from "../api";
 import { useMe } from "../me";
 
 interface Join {
@@ -25,12 +25,10 @@ export default function Sessions() {
   const nav = useNavigate();
   const now = useNow();
   const [live, setLive] = useState<LiveSession[]>([]);
-  const [hosts, setHosts] = useState<Host[]>([]);
   const [join, setJoin] = useState<Join | null>(null);
   const [label, setLabel] = useState("");
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState("");
-  const [edit, setEdit] = useState<Host | null>(null);
   const skew = useRef(0); // server clock minus browser clock
   const seen = useRef<Set<number>>(new Set());
   const [justJoined, setJustJoined] = useState<string>("");
@@ -45,14 +43,13 @@ export default function Sessions() {
   }, [params]);
 
   const load = async () => {
-    const [s, h] = await Promise.all([api<LiveSession[]>("/api/sessions"), api<Host[]>("/api/hosts")]);
+    const s = await api<LiveSession[]>("/api/sessions");
     if (s[0]) skew.current = s[0].now - Date.now() / 1000;
     for (const x of s) {
       if (!seen.current.has(x.host_id) && join) setJustJoined(x.name);
     }
     seen.current = new Set(s.map((x) => x.host_id));
     setLive(s);
-    setHosts(h);
   };
   useEffect(() => {
     load();
@@ -143,62 +140,6 @@ export default function Sessions() {
         })}
       </div>
 
-      <h3>Known servers</h3>
-      <div className="card flush">
-        <table className="table">
-          <thead><tr><th>Name</th><th>OS</th><th>Tags</th><th>Default mode</th><th>Last seen</th><th /></tr></thead>
-          <tbody>
-            {hosts.map((h) => (
-              <tr key={h.id}>
-                <td><span className={"status-dot" + (h.connected ? " on" : "")} /> {h.name}<div className="muted small">{h.address}</div></td>
-                <td className="small">{h.last_info?.OS}</td>
-                <td className="small">{h.tags}</td>
-                <td className="small">{h.default_mode || "-"}</td>
-                <td className="small">{h.connected ? "connected" : h.last_seen ? fmtTime(h.last_seen) : "-"}</td>
-                <td className="row gap">
-                  {can("operator") && <button className="btn ghost small" onClick={() => setEdit(h)}>Edit</button>}
-                  {can("admin") && <button className="btn ghost small danger-text" onClick={async () => {
-                    if (confirm(`Forget ${h.name}? This ends its session if one is open.`)) {
-                      await api(`/api/hosts/${h.id}`, { method: "DELETE" });
-                      load();
-                    }
-                  }}>Forget</button>}
-                </td>
-              </tr>
-            ))}
-            {!hosts.length && <tr><td colSpan={6} className="muted">Servers appear here after they connect once.</td></tr>}
-          </tbody>
-        </table>
-      </div>
-
-      {edit && (
-        <div className="modal-bg" onClick={() => setEdit(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>{edit.address}</h3>
-            <label>Name<input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
-            <label>Tags<input value={edit.tags || ""} onChange={(e) => setEdit({ ...edit, tags: e.target.value })} placeholder="client-a, sql, prod" /></label>
-            <label>Notes for the agent<textarea rows={4} value={edit.notes || ""} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} placeholder="Role, known quirks, what not to touch…" /></label>
-            <label>Default approval mode
-              <select value={edit.default_mode || ""} onChange={(e) => setEdit({ ...edit, default_mode: (e.target.value || null) as Mode | null })}>
-                <option value="">Use the global default</option>
-                <option value="approve">Approve changes</option>
-                <option value="auto">Auto</option>
-                <option value="readonly">Read-only</option>
-              </select>
-            </label>
-            <div className="row gap">
-              <button className="btn primary" onClick={async () => {
-                try {
-                  await api(`/api/hosts/${edit.id}`, { method: "PUT", body: edit });
-                  setEdit(null);
-                  load();
-                } catch (e: any) { alert(e.message); }
-              }}>Save</button>
-              <button className="btn ghost" onClick={() => setEdit(null)}>Cancel</button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

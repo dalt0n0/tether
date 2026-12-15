@@ -50,7 +50,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
 | **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, deny with a note to the agent, or allow every command on that server for the rest of the chat. |
-| **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Known servers keep notes and tags for the agent, but no credentials. |
+| **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Only servers with a live session are shown; nothing about them is kept for reuse. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
 | **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. |

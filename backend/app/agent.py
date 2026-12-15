@@ -92,7 +92,7 @@ BUILTIN_TOOLS = [
     },
     {
         "name": "list_hosts",
-        "description": "List known servers, which of them have an open session right now, and their last known OS info.",
+        "description": "List the servers that have an open session right now, with their OS info.",
         "input_schema": {"type": "object", "properties": {"tag": {"type": "string"}}},
     },
     {
@@ -573,8 +573,9 @@ class ConversationRunner:
                                    by=f"{self.username} via Tether agent")
             return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count}
         if call.name == "list_hosts":
-            rows = [{**r, "session_open": r.pop("id") in remote.sessions}
-                    for r in db.q("SELECT id,name,address,tags,notes,last_info,last_seen FROM hosts ORDER BY name")]
+            rows = [{k: v for k, v in r.items() if k != "id"}
+                    for r in db.q("SELECT id,name,address,tags,notes,last_info,last_seen FROM hosts ORDER BY name")
+                    if r["id"] in remote.sessions]
             if a.get("tag"):
                 rows = [r for r in rows if a["tag"].lower() in (r["tags"] or "").lower()]
             return json.dumps(rows, indent=1), False, {}
