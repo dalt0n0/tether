@@ -248,6 +248,23 @@ def main():
         actions = [r["command"] for r in admin.get("/api/audit?tool=admin").json()]
         assert any("Microsoft sign-in" in a for a in actions) and any("model providers" in a for a in actions), actions
         assert bob.get("/api/stats").json()["totals"]["tokens"] == 129
+
+        # ---- cross-site requests are refused even with the cookie (a sibling subdomain is "same site")
+        for hdrs in ({"origin": "https://evil.example"}, {"sec-fetch-site": "same-site"},
+                     {"sec-fetch-site": "cross-site"}, {"origin": "null"}):
+            r = alice.post("/api/conversations", json={"title": "x"}, headers=hdrs)
+            assert r.status_code == 403 and "Cross-site" in r.text, (hdrs, r.status_code)
+        assert alice.post("/api/conversations", json={"title": "same origin"},
+                          headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"}).status_code == 200
+        assert alice.get("/api/me", headers={"sec-fetch-site": "cross-site"}).status_code == 200  # reads are fine
+        r = TestClient(app).post("/api/login", json={"username": "alice", "password": "alice-real-pass-1"},
+                                 headers={"origin": "https://evil.example"})
+        assert r.status_code == 403  # no login CSRF either
+
+        # ---- only an admin's request may record the public URL the connect command uses (Host is client-chosen)
+        db.set_setting("detected_public_url", "http://testserver")
+        alice.get("/api/me", headers={"host": "attacker.example"})
+        assert db.get_setting("detected_public_url") == "http://testserver"
         for c in (alice, bob):
             c.__exit__(None, None, None)
     server.should_exit = True

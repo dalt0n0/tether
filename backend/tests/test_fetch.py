@@ -58,6 +58,14 @@ def main():
 
     asyncio.run(run())
     srv.shutdown()
+
+    # An internal URL always needs a person, even in Auto mode (critical, like a protected command).
+    from app.agent import ConversationRunner, ToolCall
+    r = ConversationRunner.__new__(ConversationRunner)
+    p = r._prepare({"host_id": None, "owner_id": 1}, ToolCall("t1", "fetch_url", {"url": base + "/page"}))
+    assert p.risk == "write" and p.critical == "internal-url", p
+    p = r._prepare({"host_id": None, "owner_id": 1}, ToolCall("t2", "fetch_url", {"url": "https://1.1.1.1/"}))
+    assert p.risk == "read" and not p.critical, p
     print("fetch tests passed")
 
 

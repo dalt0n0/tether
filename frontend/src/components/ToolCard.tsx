@@ -69,7 +69,11 @@ export function ApprovalCard({ a, onDecide, more = 0 }: { a: Approval; onDecide:
       {a.critical && (
         <div className="critical-note">
           <Icon name="warn" size={15} />
-          <span>Matches the protected pattern <code>{a.critical}</code>. It always needs approval, even in Auto mode.</span>
+          {a.critical === "internal-url" ? (
+            <span>Fetches an address inside your network, from Tether itself. It always needs approval, even in Auto mode.</span>
+          ) : (
+            <span>Matches the protected pattern <code>{a.critical}</code>. It always needs approval, even in Auto mode.</span>
+          )}
         </div>
       )}
       {editing ? (

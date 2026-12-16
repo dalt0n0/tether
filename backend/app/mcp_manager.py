@@ -72,10 +72,23 @@ class McpManager:
                 auth = None
                 if row.get("auth_type") == "oauth":
                     def needs_sign_in(url: str) -> None:
+                        if not url.startswith(("https://", "http://")):  # it's opened in the user's browser
+                            raise RuntimeError("The server's sign-in address isn't a web address.")
                         st.status, st.auth_url, st.error = "needs_auth", url, ""
                         ready.set()  # let the API call return; the flow keeps waiting for the callback
                     auth = mcp_oauth.build_provider(row, needs_sign_in)
-                http = await stack.enter_async_context(httpx2.AsyncClient(headers=headers, timeout=60, auth=auth))
+                hooks = {}
+                if row.get("owner_id") is not None:
+                    # A personal server's URL was checked when it was saved, but the server (or the OAuth
+                    # metadata it points to) can still send Tether to an internal address later.
+                    async def public_only(request) -> None:
+                        from .agent import _is_private_url
+                        if await asyncio.to_thread(_is_private_url, str(request.url)):
+                            raise PermissionError(f"Blocked: {request.url.host} is inside your network. "
+                                                  "Personal MCP servers may only reach public addresses.")
+                    hooks = {"request": [public_only]}
+                http = await stack.enter_async_context(httpx2.AsyncClient(headers=headers, timeout=60, auth=auth,
+                                                                          event_hooks=hooks))
                 ctx = streamable_http_client(row["url"], http_client=http)
             async with ctx as streams:
                 read, write = streams[0], streams[1]

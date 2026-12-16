@@ -451,7 +451,11 @@ class ConversationRunner:
         if call.name == "fetch_url":
             url = str(a.get("url", ""))
             if _is_private_url(url):
-                return Prepared("write", "URL points inside your network", url, f"GET {url}", "fetch:private")
+                # Tether's own network position (the proxy, the hypervisor, the LAN) is not something the
+                # engineer gave the agent by choosing Auto, so this always asks.
+                p = Prepared("write", "URL points inside your network", url, f"GET {url}", "fetch:private")
+                p.critical = "internal-url"
+                return p
             return Prepared("read", "public URL", url, f"GET {url}")
         for st, t in mcp.all_tools(conv["owner_id"]):
             if mcp_tool_name(st.name, t.name) == call.name:
@@ -545,7 +549,7 @@ class ConversationRunner:
             host = _host_by_name(a.get("host"), conv["host_id"], conv["owner_id"])
             if not host:
                 return "No such host. Call list_hosts, or ask the user to attach one.", True, {}
-            timeout = int(a.get("timeout_seconds") or cfg("command_timeout"))
+            timeout = max(5, min(int(a.get("timeout_seconds") or cfg("command_timeout")), 3600))
             res = await remote.run(host["id"], a["command"], timeout=timeout, cancel=self.cancel_event,
                                    by=f"{self.username} via Tether agent")
             return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count}

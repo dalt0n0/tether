@@ -86,6 +86,8 @@ class GuardMiddleware:
             return await PlainTextResponse("Not found", 404)(scope, receive, send)
         if scope["type"] == "websocket":
             return await self.app(scope, receive, send)
+        if not path.startswith(PUBLIC_PREFIXES) and _cross_site(scope):
+            return await JSONResponse({"detail": "Cross-site request refused"}, 403)(scope, receive, send)
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
@@ -104,6 +106,29 @@ class GuardMiddleware:
 
 
 app.add_middleware(GuardMiddleware)
+
+
+_UNSAFE = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def _cross_site(scope) -> bool:
+    """A state-changing request that a browser says came from another origin.
+
+    The session cookie is SameSite=Strict, but "same site" covers sibling subdomains: a page on any other
+    host under the same registrable domain could still post here with the cookie. Browsers always send
+    Origin on cross-origin POSTs (and Sec-Fetch-Site), so refuse those. Requests without either header
+    (curl, tests, old clients) have no ambient cookie to abuse and are left to the normal checks.
+    """
+    if scope.get("method") not in _UNSAFE:
+        return False
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+    site = headers.get("sec-fetch-site", "")
+    if site in ("cross-site", "same-site"):
+        return True
+    origin = headers.get("origin", "")
+    if origin and origin != "null":
+        return origin.split("://", 1)[-1] != headers.get("host", "")
+    return origin == "null"
 
 
 def _origin_ok(ws: WebSocket) -> bool:
@@ -293,9 +318,11 @@ def logout(request: Request, response: Response):
 @app.get("/api/me")
 def me(request: Request, user=User):
     # Remember how browsers reach us (behind the reverse proxy this is the public https URL); used for OAuth
-    # redirect URIs and the connect command when PUBLIC_URL isn't set.
+    # redirect URIs and the connect command when PUBLIC_URL isn't set. It comes from the Host header, which a
+    # client can choose, so only an admin's browser may set it: otherwise anyone signed in could point every
+    # connect command (irm ... | iex) at a server of their own.
     detected = str(request.base_url).rstrip("/")
-    if detected != db.get_setting("detected_public_url"):
+    if not settings.public_url and has_role(user, "admin") and detected != db.get_setting("detected_public_url"):
         db.set_setting("detected_public_url", detected)
     u = db.one("SELECT totp_secret_enc FROM users WHERE id=?", (user["id"],))
     return {"username": user["username"], "display_name": user["display_name"] or user["username"],
@@ -821,6 +848,8 @@ async def ws_agent(ws: WebSocket):
     peer = ws.client.host if ws.client else "?"
     try:
         hello = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=15))
+        if not isinstance(hello, dict):
+            raise ValueError("hello must be an object")
     except Exception:
         await ws.close(code=4400)
         return
@@ -829,7 +858,8 @@ async def ws_agent(ws: WebSocket):
         await ws.send_text(json.dumps({"type": "bye", "reason": "invalid or expired token"}))
         await ws.close(code=4401)
         return
-    info = {k: (str(v)[:300] if not isinstance(v, bool) else v) for k, v in (hello.get("info") or {}).items()}
+    raw_info = hello.get("info") if isinstance(hello.get("info"), dict) else {}
+    info = {str(k)[:64]: (str(v)[:300] if not isinstance(v, bool) else v) for k, v in list(raw_info.items())[:40]}
     info["ConnectedFrom"] = peer
     host = upsert_host(info, grant.owner_id)
     if grant.label and host["name"] != grant.label and not db.one(
@@ -848,6 +878,8 @@ async def ws_agent(ws: WebSocket):
     try:
         while True:
             msg = json.loads(await ws.receive_text())
+            if not isinstance(msg, dict):
+                continue
             if msg.get("type") == "result":
                 session.deliver(msg)
             elif msg.get("type") == "bye":

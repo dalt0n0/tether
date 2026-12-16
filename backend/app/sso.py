@@ -198,7 +198,12 @@ def _user_for_claims(claims: dict) -> dict:
     role = max(roles, key=_RANK.index) if roles else None
 
     u = db.one("SELECT * FROM users WHERE entra_oid=?", (oid,))
-    if not u and upn:
+    # Linking by name trusts the name, so only a tenant member's UPN counts: never the `email` claim
+    # (unverified) and never a guest, whose name is set by their home directory (`idp` names it).
+    own_name = (claims.get("preferred_username") or claims.get("upn") or "").strip()
+    guest = bool(claims.get("idp")) and claims.get("idp") != claims.get("iss")
+    if not u and own_name and not guest:
+        upn = own_name
         # First Entra sign-in for an account an admin created with the same username (the UPN).
         u = db.one("SELECT * FROM users WHERE lower(username)=lower(?) AND entra_oid IS NULL", (upn,))
         if u:

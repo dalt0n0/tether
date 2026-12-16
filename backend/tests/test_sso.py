@@ -128,6 +128,22 @@ def main():
             r, _ = sign_in(c, oid="oid-alice", preferred_username="alice@contoso.com", roles=["Tether.Operator"])
             assert "disabled" in error_of(r)
 
+        # 6b. An existing account is linked by name only to a member's UPN: not to a guest (whose name their
+        #     home directory sets) and not through the unverified email claim.
+        r0 = admin.post("/api/users", json={"username": "dave@contoso.com", "role": "operator"}); assert r0.status_code == 200, r0.text
+        with TestClient(app) as c:
+            r, _ = sign_in(c, oid="oid-guest", preferred_username="dave@contoso.com",
+                           idp="https://sts.windows.net/99999999-9999-9999-9999-999999999999/")
+            assert "set up" in error_of(r) or "taken" in error_of(r), error_of(r)
+            r, _ = sign_in(c, oid="oid-mail", email="dave@contoso.com")
+            assert error_of(r), "email claim must not link an account"
+        dave = {u["username"]: u for u in admin.get("/api/users").json()}["dave@contoso.com"]
+        assert not dave["entra_linked"], dave
+        with TestClient(app) as c:
+            r, _ = sign_in(c, oid="oid-dave", preferred_username="dave@contoso.com")
+            assert r.status_code == 200 and "sso_error=" not in r.text, r.text
+        assert {u["username"]: u for u in admin.get("/api/users").json()}["dave@contoso.com"]["entra_linked"]
+
         # 7. The callback HTML can't be turned into an open redirect or markup injection.
         with TestClient(app) as c:
             r = c.get('/api/auth/entra/callback?error=x&error_description="><script>alert(1)</script>', follow_redirects=False)
