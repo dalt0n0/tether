@@ -38,8 +38,11 @@ const STATUS: Record<string, [string, string]> = {
   stopped: ["", "stopped"],
 };
 
-export default function McpPage() {
-  const isAdmin = useMe().can("admin");
+export default function McpPage({ scope = "shared", embedded = false }: { scope?: "shared" | "personal"; embedded?: boolean }) {
+  const { can } = useMe();
+  const personal = scope === "personal";
+  const isAdmin = personal ? can("operator") : can("admin"); // may manage the servers in this list
+  const [shared, setShared] = useState<Server[]>([]);
   const [servers, setServers] = useState<Server[]>([]);
   const [edit, setEdit] = useState<any>(null);
   const [err, setErr] = useState("");
@@ -48,9 +51,10 @@ export default function McpPage() {
   const [copied, setCopied] = useState(false);
   const poll = useRef<number | null>(null);
 
-  const load = () => api<Server[]>("/api/mcp").then(setServers);
+  const load = () => api<Server[]>(`/api/mcp?scope=${scope}`).then(setServers);
   useEffect(() => {
     load();
+    if (personal) api<Server[]>("/api/mcp?scope=shared").then(setShared);
     api("/api/mcp/oauth/redirect-uri").then((r) => setRedirectUri(r.redirect_uri));
   }, []);
   // While a sign-in is pending, refresh until it completes.
@@ -79,9 +83,9 @@ export default function McpPage() {
       oauth_scope: edit.oauth_scope || null,
     };
     try {
-      const r = await api(edit.id ? `/api/mcp/${edit.id}` : "/api/mcp", { method: edit.id ? "PUT" : "POST", body });
+      const r = await api(edit.id ? `/api/mcp/${edit.id}` : `/api/mcp?scope=${scope}`, { method: edit.id ? "PUT" : "POST", body });
       setEdit(null);
-      const list = await api<Server[]>("/api/mcp");
+      const list = await api<Server[]>(`/api/mcp?scope=${scope}`);
       setServers(list);
       const s = list.find((x) => x.id === (edit.id || r.id));
       if (s?.status === "needs_auth" && s.auth_url) window.open(s.auth_url, "_blank", "noopener");
@@ -98,20 +102,22 @@ export default function McpPage() {
   };
 
   return (
-    <div className="page">
+    <div className={embedded ? "" : "page"}>
       <div className="page-head">
-        <h1>MCP servers</h1>
-        <span className="muted">The agent sees these tools as <code>mcp__server__tool</code>. Tools not marked read-only need approval in Approve mode.</span>
+        {!embedded && <h1>{personal ? "My MCP servers" : "Shared MCP servers"}</h1>}
+        <span className="muted">{personal
+          ? "Remote MCP servers only your chats can use, signed in with your own account."
+          : "Everyone's agent can use these. People can add their own under Settings."} Tools not marked read-only need approval in Approve mode.</span>
         <span className="grow" />
         {isAdmin && <button className="btn primary" onClick={() => setEdit({ transport: "http", auth_type: "oauth", enabled: true })}>+ Add server</button>}
       </div>
-      {!servers.length && <div className="card muted">No MCP servers configured.</div>}
+      {!servers.length && <div className="card muted">{personal ? "You haven't added any MCP servers." : "No shared MCP servers."}</div>}
       {servers.map((s) => {
         const [cls, label] = STATUS[s.status] || ["", s.status];
         return (
           <div key={s.id} className="card">
             <div className="row gap wrap">
-              <span className={"status-dot" + (s.status === "ready" ? " on" : s.status === "error" ? " bad" : s.status === "needs_auth" ? " busy" : "")} />
+              <span className={"status-dot" + (s.status === "ready" ? " on" : s.status === "error" ? " bad" : s.status === "needs_auth" ? " wait" : "")} />
               <b>{s.name}</b>
               <span className="pill">{s.transport}</span>
               {s.auth_type === "oauth" && <span className="pill blue">OAuth{s.oauth?.signed_in ? " · signed in" : ""}</span>}
@@ -147,6 +153,20 @@ export default function McpPage() {
         );
       })}
 
+      {personal && shared.length > 0 && <>
+        <h3>Shared with everyone</h3>
+        <div className="card flush">
+          <table className="table">
+            <tbody>
+              {shared.map((s) => (
+                <tr key={s.id}><td><b>{s.name}</b></td><td><span className={"pill " + (STATUS[s.status]?.[0] || "")}>{STATUS[s.status]?.[1] || s.status}</span></td>
+                  <td className="muted small">{s.tools.length} tools</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </>}
+
       {edit && (
         <div className="modal-bg" onClick={() => setEdit(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -154,15 +174,15 @@ export default function McpPage() {
             {!edit.id && (
               <div className="row gap wrap small">
                 <span className="muted">Examples:</span>
-                {EXAMPLES.map((x) => <button key={x.name} className="btn ghost small" onClick={() => setEdit({ ...edit, ...x })}>{x.name}</button>)}
+                {EXAMPLES.filter((x) => !personal || x.transport === "http").map((x) => <button key={x.name} className="btn ghost small" onClick={() => setEdit({ ...edit, ...x })}>{x.name}</button>)}
               </div>
             )}
             <div className="grid2">
-              <label>Name<input value={edit.name || ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="ninjaone" /></label>
+              <label>Name<input value={edit.name || ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="rmm" /></label>
               <label>Transport
-                <select value={edit.transport} onChange={(e) => setEdit({ ...edit, transport: e.target.value })}>
+                <select value={edit.transport} disabled={personal} onChange={(e) => setEdit({ ...edit, transport: e.target.value })}>
                   <option value="http">Remote (streamable HTTP)</option>
-                  <option value="stdio">Local process (stdio, runs in the container)</option>
+                  {!personal && <option value="stdio">Local process (stdio, runs in the container)</option>}
                 </select>
               </label>
             </div>
@@ -202,7 +222,7 @@ export default function McpPage() {
                     </label>
                     <details open={!!edit.oauth_client_id}>
                       <summary className="small">The provider doesn't allow automatic registration (use your own client ID)</summary>
-                      <div className="muted small">Create an app at the provider (for example an API client app in NinjaOne) with the redirect URI above, then enter its ID here.</div>
+                      <div className="muted small">Create an app at the provider with the redirect URI above, then enter its ID here.</div>
                       <div className="grid2">
                         <label>Client ID<input value={edit.oauth_client_id || ""} onChange={(e) => setEdit({ ...edit, oauth_client_id: e.target.value })} /></label>
                         <label>Client secret{edit.has_client_secret ? " (stored, blank keeps it)" : " (if any)"}

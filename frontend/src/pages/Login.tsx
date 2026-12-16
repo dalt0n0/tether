@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { Mark } from "../components/Icon";
 
 export default function Login({ onDone }: { onDone: () => void }) {
   const [username, setU] = useState("admin");
@@ -37,7 +38,7 @@ export default function Login({ onDone }: { onDone: () => void }) {
         }}
       >
         <div className="brand big">
-          <span className="logo">T</span> Tether
+          <Mark size={28} /> Tether
         </div>
         {cfg?.entra && !needCode && (
           <a className="btn primary sso" href="/api/auth/entra/start">

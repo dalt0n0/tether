@@ -20,4 +20,10 @@ The design and its limits are described under "Security model" in the README.
 
 ## Supported versions
 
-Only the latest commit on `main` gets fixes.
+| Version | Supported |
+|---|---|
+| 1.0.x (latest) | Yes |
+| Builds from before 1.0.0 | No: upgrade to the latest release |
+
+Security fixes ship as a patch release (for example `1.0.1`) of the latest minor version. See
+[docs/VERSIONING.md](docs/VERSIONING.md) for how versions and upgrades work.

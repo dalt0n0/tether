@@ -16,7 +16,7 @@ export default function Dashboard() {
   if (!s) return <div className="page muted">Loading…</div>;
   const T = s.totals;
   const tiles = [
-    ["Hosts", T.hosts], ["Open sessions", T.active_sessions], ["Conversations", T.conversations],
+    ["Servers", T.hosts], ["Open sessions", T.active_sessions], ["Conversations", T.conversations],
     ["Commands run", T.commands], ["Tokens", T.tokens.toLocaleString()], ["MCP tools", T.mcp_tools],
   ];
   return (
@@ -25,12 +25,12 @@ export default function Dashboard() {
         <h1>Dashboard</h1>
         <span className="grow" />
         <div className="seg">
-          {[7, 30, 90].map((d) => <button key={d} className={d === days ? "on" : ""} onClick={() => setDays(d)}>{d}d</button>)}
+          {[7, 30, 90].map((d) => <button key={d} className={d === days ? "on" : ""} onClick={() => setDays(d)}>{d} days</button>)}
         </div>
       </div>
-      <div className="tiles">
+      <div className="title-block">
         {tiles.map(([k, v]) => (
-          <div key={k} className="tile"><div className="tile-v">{v}</div><div className="tile-k">{k}</div></div>
+          <div key={k} className="f"><div className="label">{k}</div><div className="v">{v}</div></div>
         ))}
       </div>
       <div className="dash-grid">
@@ -44,7 +44,7 @@ export default function Dashboard() {
           {!sessions.length && <div className="muted small">No open remote sessions.</div>}
           {sessions.map((x) => (
             <div key={x.host_id} className="row gap sess">
-              <span className={"status-dot on" + (x.busy ? " busy" : "")} />
+              <span className={"seg-line" + (x.busy ? " busy" : "")} style={{ marginRight: 4 }} />
               <b>{x.name}</b>
               <span className="muted small grow">{x.info?.OS}</span>
               <span className="muted small">idle since {fmtTime(x.last_used)}</span>

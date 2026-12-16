@@ -49,6 +49,8 @@ class Settings:
         "ENTRA_AUTHORITY", "https://login.microsoftonline.com").rstrip("/"))
     # Who may still sign in with a Tether password: "all", or "admins" (break-glass only, once SSO works).
     password_login: str = field(default_factory=lambda: os.environ.get("PASSWORD_LOGIN", "all").strip().lower())
+    # Workflows (saved playbooks) are switched off for now; set true to bring the page back.
+    workflows_enabled: bool = field(default_factory=lambda: _bool("WORKFLOWS_ENABLED", False))
     static_dir: Path = field(default_factory=lambda: Path(os.environ.get("STATIC_DIR", str(Path(__file__).resolve().parent.parent / "static"))))
 
     @property

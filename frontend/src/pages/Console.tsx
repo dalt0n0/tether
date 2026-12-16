@@ -125,7 +125,7 @@ export default function Console() {
         </div>
         <div ref={end} />
       </div>
-      <div className="muted small">Enter runs · Shift+Enter new line · ↑/↓ history · <code>cls</code> clears · <Link to="/sessions">back to sessions</Link></div>
+      <div className="muted small">Enter runs · Shift+Enter new line · Up/Down for history · <code>cls</code> clears · <Link to="/sessions">back to sessions</Link></div>
     </div>
   );
 }

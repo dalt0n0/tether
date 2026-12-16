@@ -3,8 +3,9 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, Conversation, fmtTime, Host, Mode, wsUrl } from "../api";
-import ModelSelect from "../components/ModelSelect";
-import ToolCard, { Approval, ApprovalCard, ToolItem } from "../components/ToolCard";
+import ModelSelect, { lastModel } from "../components/ModelSelect";
+import ToolCard, { Approval, ApprovalCard, nodeFor, ToolItem } from "../components/ToolCard";
+import Icon from "../components/Icon";
 import { useMe } from "../me";
 
 type Item =
@@ -21,23 +22,24 @@ const MODE_INFO: Record<Mode, { label: string; hint: string }> = {
 
 function itemsFromMessages(messages: any[]): Item[] {
   const items: Item[] = [];
-  const byId: Record<string, ToolItem> = {};
+  // A Map, not an object: tool ids come from the model, and an id such as __proto__ must stay a plain key.
+  const byId = new Map<string, ToolItem>();
   for (const m of messages) {
     for (const b of m.content as any[]) {
       if (m.role === "user" && b.type === "text") items.push({ kind: "user", text: b.text });
       else if (b.type === "text" && b.text) items.push({ kind: "assistant", text: b.text });
       else if (b.type === "tool_use" || b.type === "server_tool_use") {
         const t: ToolItem = { kind: "tool", id: b.id, name: b.name, input: b.input, status: "done" };
-        byId[b.id] = t;
+        byId.set(String(b.id), t);
         items.push(t);
-      } else if (b.type === "tool_result" && byId[b.tool_use_id]) {
-        const t = byId[b.tool_use_id];
+      } else if (b.type === "tool_result" && byId.has(String(b.tool_use_id))) {
+        const t = byId.get(String(b.tool_use_id))!;
         t.result = typeof b.content === "string" ? b.content : JSON.stringify(b.content);
         t.is_error = b.is_error;
         t.meta = m.meta?.tools?.[b.tool_use_id];
-      } else if (b.type === "web_search_tool_result" && byId[b.tool_use_id]) {
+      } else if (b.type === "web_search_tool_result" && byId.has(String(b.tool_use_id))) {
         const r = Array.isArray(b.content) ? b.content.map((x: any) => `${x.title}\n${x.url}`).join("\n\n") : JSON.stringify(b.content);
-        byId[b.tool_use_id].result = r;
+        byId.get(String(b.tool_use_id))!.result = r;
       }
     }
   }
@@ -46,7 +48,7 @@ function itemsFromMessages(messages: any[]): Item[] {
 
 export default function Chat() {
   const { can } = useMe();
-  const canRun = can("operator");
+  const [listOpen, setListOpen] = useState(false); // phones: the chat list replaces the chat
   const { id } = useParams();
   const cid = id ? Number(id) : null;
   const nav = useNavigate();
@@ -128,6 +130,9 @@ export default function Chat() {
       case "turn_end":
         setRunning(false);
         setApprovals({});
+        // A stopped turn sends no result for the step it was on; show it as the server stores it.
+        setItems((its) => its.map((t) => (t.kind === "tool" && (t.status === "running" || t.status === "awaiting")
+          ? { ...t, status: "done", is_error: true, result: t.result ?? "Interrupted by the user." } : t)));
         loadConvs();
         break;
       case "title":
@@ -188,7 +193,11 @@ export default function Chat() {
   };
 
   const newChat = async (opts: Partial<Conversation> = {}) => {
-    const c = await api("/api/conversations", { body: { model: conv?.model, mode: conv?.mode, host_id: conv?.host_id, ...opts } });
+    // Start from this chat's choices if it's ours, else from the model last picked.
+    const base = conv && conv.mine !== false
+      ? { model: conv.model, mode: conv.mode, host_id: conv.host_id, connection_id: conv.connection_id }
+      : lastModel();
+    const c = await api("/api/conversations", { body: { ...base, ...opts } });
     await loadConvs();
     nav(`/chat/${c.id}`);
     return c;
@@ -230,52 +239,88 @@ export default function Chat() {
     wsRef.current?.send(JSON.stringify({ type: "approval", approval_id: a.approval_id, ...d }));
   };
 
+  const { me } = useMe();
+  const removeChat = async (c: Conversation) => {
+    if (!confirm(`Delete "${c.title}"?\n\nThe whole conversation is removed and can't be recovered. The audit log keeps its commands.`)) return;
+    await api(`/api/conversations/${c.id}`, { method: "DELETE" });
+    if (c.id === cid) nav("/chat");
+    else loadConvs();
+  };
+  const mine = !conv || conv.mine !== false;
+  const canRun = can("operator") && mine;
   const shown = convs.filter((c) => !filter || `${c.title} ${c.host_name || ""}`.toLowerCase().includes(filter.toLowerCase()));
   const pending = Object.values(approvals);
+  // Where the energized path stops: the first step waiting on a person, else the end of the run.
+  const firstWait = items.findIndex((x) => x.kind === "tool" && (approvals[x.id] || x.status === "awaiting"));
+  const activeIdx = firstWait >= 0 ? firstWait : items.length;
 
   return (
-    <div className="chat-layout">
+    <div className={"chat-layout" + (listOpen ? " list-open" : "")}>
       <div className="conv-list">
-        {canRun && <button className="btn primary full" onClick={() => newChat({ host_id: null as any })}>+ New chat</button>}
+        {can("operator") && <button className="btn full" onClick={() => { setListOpen(false); newChat({ host_id: null as any }); }}><Icon name="plus" size={15} /> New chat</button>}
         <input className="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <div className="conv-scroll">
           {shown.map((c) => (
-            <Link key={c.id} to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")}>
-              <div className="conv-title">
-                {c.running && <span className="live-dot" />}
-                {c.title}
-              </div>
-              <div className="muted small">
-                {c.host_name ? `${c.host_name} · ` : ""}
-                {c.created_by ? `${c.created_by} · ` : ""}
-                {fmtTime(c.updated_at)}
-              </div>
-            </Link>
+            <div key={c.id} className="conv-row">
+              <Link to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")} onClick={() => setListOpen(false)}>
+                <div className="conv-title">
+                  {c.running && <span className="live-dot" />}
+                  {c.title}
+                </div>
+                <div className="muted small">
+                  {c.host_name ? `${c.host_name} · ` : ""}
+                  {fmtTime(c.updated_at)}
+                </div>
+              </Link>
+              {can("operator") && <button className="conv-del" title="Delete chat" aria-label={`Delete chat: ${c.title}`} onClick={() => removeChat(c)}>
+                <Icon name="trash" size={14} />
+              </button>}
+            </div>
           ))}
         </div>
       </div>
 
       <div className="chat">
         <div className="chat-head">
-          <div className="chat-title">{conv?.title || "New chat"}</div>
-          <fieldset className="head-controls" disabled={!canRun}>
-          <ModelSelect value={conv?.model || "sonnet"} onChange={(m) => (conv ? patch({ model: m }) : newChat({ model: m }))} />
-          <div className="seg" title={MODE_INFO[conv?.mode || "approve"].hint}>
-            {(Object.keys(MODE_INFO) as Mode[]).map((m) => (
-              <button key={m} className={(conv?.mode || "approve") === m ? `on mode-${m}` : ""} onClick={() => (conv ? patch({ mode: m }) : newChat({ mode: m }))}>
-                {MODE_INFO[m].label}
-              </button>
-            ))}
+          <div className="f title-cell">
+            <button className="btn ghost small mobile-only" onClick={() => setListOpen(true)} aria-label="Show chats"><Icon name="chevron" size={14} className="flip" /> Chats</button>
+            <div className="chat-title">{conv?.title || "New chat"}{conv?.owner && !mine && <span className="owner"> · {conv.owner}'s chat</span>}</div>
           </div>
-          <select className="host-select" value={conv?.host_id ?? ""} onChange={(e) => {
-            const v = e.target.value ? Number(e.target.value) : null;
-            conv ? patch({ host_id: v }) : newChat({ host_id: v as any });
-          }}>
-            <option value="">No host attached</option>
-            {hosts.map((h) => <option key={h.id} value={h.id}>{h.name}{h.connected ? " ● connected" : " (not connected)"}</option>)}
-          </select>
+          <fieldset className="head-controls" disabled={!canRun}>
+          <div className="f">
+            <span className="label">Server</span>
+            <select className="host-select" aria-label="Attached server" value={conv?.host_id ?? ""} onChange={(e) => {
+              const v = e.target.value ? Number(e.target.value) : null;
+              conv ? patch({ host_id: v }) : newChat({ host_id: v as any });
+            }}>
+              <option value="">None attached</option>
+              {hosts.filter((h) => h.connected || h.id === conv?.host_id).map((h) => <option key={h.id} value={h.id}>{h.name}{h.connected ? "" : " (session ended)"}</option>)}
+            </select>
+          </div>
+          <div className="f">
+            <span className="label">Model</span>
+            <ModelSelect value={conv?.model || lastModel().model || "sonnet"} connectionId={conv ? conv.connection_id : lastModel().connection_id}
+              onChange={(m, c) => (conv ? patch({ model: m, connection_id: c }) : newChat({ model: m, connection_id: c }))} />
+          </div>
+          <div className="f">
+            <span className="label">Mode</span>
+            <div className="seg" title={MODE_INFO[conv?.mode || "approve"].hint}>
+              {(Object.keys(MODE_INFO) as Mode[]).map((m) => (
+                <button key={m} className={(conv?.mode || "approve") === m ? `on mode-${m}` : ""} onClick={() => (conv ? patch({ mode: m }) : newChat({ mode: m }))}>
+                  {MODE_INFO[m].label}
+                </button>
+              ))}
+            </div>
+          </div>
           </fieldset>
-          {conv?.host_id && canRun && <Link className="btn ghost small" to={`/console/${conv.host_id}`}>Open console</Link>}
+          <div className="f tools">
+            <button className="btn small" aria-pressed={!!conv?.web_search} disabled={!canRun}
+              title="Let the agent search the web in this chat. Off by default: with it on, models tend to search on every reply."
+              onClick={() => (conv ? patch({ web_search: !conv.web_search }) : newChat({ web_search: true }))}>
+              <Icon name="globe" size={14} /><span className="btn-text"> Web</span>
+            </button>
+            {conv?.host_id && canRun && <Link className="btn small" to={`/console/${conv.host_id}`} title="Open the PowerShell console on this server" aria-label="Console"><Icon name="console" size={14} /><span className="btn-text"> Console</span></Link>}
+          </div>
         </div>
 
         <div className="messages" ref={scrollRef} onScroll={(e) => {
@@ -285,39 +330,78 @@ export default function Chat() {
           {!items.length && (
             <div className="empty">
               <h2>What are we fixing?</h2>
-              <p className="muted">Attach a host, pick an approval mode, and describe the problem. Or start a playbook from Workflows.</p>
+              <p>Attach a server, pick an approval mode, and describe the problem. Every step the agent takes lands on the line below it.</p>
               <div className="suggestions">
-                {["Why is the server slow right now?", "Check disk space and what is using it", "Which automatic services are stopped and why?", "Summarise errors in the event logs from the last 24h"].map((s) => (
-                  <button key={s} className="btn ghost" onClick={() => setInput(s)}>{s}</button>
+                {["Why is the server slow right now?", "Check disk space and what is using it", "Which automatic services are stopped, and why?", "Summarise errors in the event logs from the last 24 hours"].map((s) => (
+                  <button key={s} onClick={() => setInput(s)}><Icon name="arrow" size={15} />{s}</button>
                 ))}
               </div>
             </div>
           )}
+          {items.length > 0 && <div className="run">
           {items.map((it, i) => {
-            if (it.kind === "user") return <div key={i} className="msg user">{it.text}</div>;
-            if (it.kind === "assistant")
+            const lit = (running || pending.length > 0) && i < activeIdx ? " lit" : "";
+            if (it.kind === "user")
               return (
-                <div key={i} className="msg assistant md">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{it.text}</ReactMarkdown>
+                <div key={i} className={"step user-step" + lit}>
+                  <span className="node user" />
+                  <div className="who">{conv?.owner && !mine ? conv.owner : me?.display_name || me?.username || "You"}</div>
+                  <div className="msg user">{it.text}</div>
                 </div>
               );
-            if (it.kind === "notice") return <div key={i} className={"notice" + (it.error ? " error" : "")}>{it.text}</div>;
+            if (it.kind === "assistant")
+              return (
+                <div key={i} className={"step" + (it.live ? " lit" : lit)}>
+                  <span className="node text" />
+                  <div className="msg assistant md">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{it.text}</ReactMarkdown>
+                  </div>
+                </div>
+              );
+            if (it.kind === "notice")
+              return (
+                <div key={i} className={"step" + lit}>
+                  <span className={"node " + (it.error ? "fault" : "note")} />
+                  <div className={"notice" + (it.error ? " error" : "")}>{it.text}</div>
+                </div>
+              );
             const a = approvals[it.id];
+            if (a && it.status !== "awaiting") it = { ...it, status: "awaiting" }; // after a reload the snapshot only lists approvals
+            const n = nodeFor(it);
             return (
-              <div key={it.id + i}>
-                <ToolCard t={it} />
-                {a && (canRun ? <ApprovalCard a={a} onDecide={(d) => decide(a, d)} />
-                  : <div className="notice">Waiting for an operator to approve this command.</div>)}
+              <div key={it.id + i} className={"step " + (n.step || lit)}>
+                <span className={"node " + n.node} />
+                {n.step === "open" && <span className="blade" />}
+                <ToolCard t={it as ToolItem} />
+                {a && !canRun && <div className="notice warn" style={{ marginTop: 6 }}>Waiting for {conv?.owner || "the chat's owner"} to approve this.</div>}
               </div>
             );
           })}
-          {running && !pending.length && <div className="thinking"><span /><span /><span /></div>}
+          {running && !pending.length && (
+            <div className="step lit">
+              <span className="node running" />
+              <div className="thinking">Working…</div>
+            </div>
+          )}
+          </div>}
           <div ref={endRef} />
         </div>
 
-        {!canRun ? <div className="composer muted small">Your account is view-only. Ask an admin for the operator role to run the agent.</div> : <div className="composer">
+        {canRun && pending.length > 0 ? (
+          <div className={"decision" + (pending[0].critical ? " critical" : "")}>
+            <ApprovalCard key={pending[0].approval_id} a={pending[0]} more={pending.length - 1} onDecide={(d) => decide(pending[0], d)} />
+            {/* Deny refuses this one command and the agent carries on; this ends the whole turn. */}
+            <button className="btn ghost small decision-stop" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}>
+              <Icon name="stop" size={13} /> Stop the agent
+            </button>
+          </div>
+        ) : !canRun ? <div className="composer readonly">{!mine
+          ? `This is ${conv?.owner || "someone else"}'s chat. You can read it; only they can use it.`
+          : "Your account is view-only. Ask an admin for the operator role to run the agent."}</div> : <div className="composer">
+          <div className="composer-box">
           <textarea
-            placeholder={conv?.host_name ? `Ask about ${conv.host_name}… (/help for commands)` : "Describe the problem… (/connect <host> to attach a server)"}
+            aria-label="Message to the agent"
+            placeholder={conv?.host_name ? `Ask about ${conv.host_name}…  (/help for commands)` : "Describe the problem…  (/connect <server> attaches one)"}
             value={input}
             rows={Math.min(8, Math.max(2, input.split("\n").length))}
             onChange={(e) => setInput(e.target.value)}
@@ -332,15 +416,16 @@ export default function Chat() {
             }}
           />
           <div className="composer-bar">
-            <span className="muted small">
-              {tokens.in + tokens.out > 0 && `${tokens.in.toLocaleString()} in · ${tokens.out.toLocaleString()} out tokens this session`}
+            <span className="muted small tnum">
+              {tokens.in + tokens.out > 0 ? `${tokens.in.toLocaleString()} in · ${tokens.out.toLocaleString()} out tokens this session` : "Enter sends · Shift+Enter for a new line"}
             </span>
             <span className="grow" />
             {running ? (
-              <button className="btn danger" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}>Stop</button>
+              <button className="btn danger small" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}><Icon name="stop" size={13} /> Stop</button>
             ) : (
-              <button className="btn primary" disabled={!input.trim()} onClick={() => { sendText(input); setInput(""); }}>Send</button>
+              <button className="btn primary small" disabled={!input.trim()} onClick={() => { sendText(input); setInput(""); }}>Send <Icon name="send" size={13} /></button>
             )}
+          </div>
           </div>
         </div>}
       </div>

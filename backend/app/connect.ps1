@@ -30,8 +30,33 @@
     }
 
     # ---- local log -------------------------------------------------------------------
+    # Any local user may create folders in ProgramData, so one could pre-create this one (to read the logs)
+    # or turn it into a junction (to make this elevated window write somewhere else). Use it only when it and
+    # its parent are real folders owned by Administrators, SYSTEM or you, then lock it to Administrators and
+    # SYSTEM. Otherwise, or when not elevated, the log goes to your own temp folder.
+    function Protect-LogDir($dir) {
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($d in @((Split-Path $dir -Parent), $dir)) {
+            $item = Get-Item -LiteralPath $d -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $owner = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notin @('S-1-5-32-544', 'S-1-5-18', $me)) { return $false }
+        }
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $dir -AclObject $acl
+        return $true
+    }
     $logDir = if ($onWindows) { Join-Path $env:ProgramData 'Tether\sessions' } else { '/var/log/tether' }
-    try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } catch { $logDir = [IO.Path]::GetTempPath() }
+    try {
+        if ($onWindows -and -not $elevated) { throw 'not elevated' }
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        if ($onWindows -and -not (Protect-LogDir $logDir)) { throw 'log folder is not safe to use' }
+    } catch { $logDir = [IO.Path]::GetTempPath() }
     $logFile = Join-Path $logDir ("session-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
     function Write-Log($text) { try { Add-Content -Path $logFile -Value ("[{0:s}] {1}" -f (Get-Date), $text) -Encoding UTF8 } catch { } }
 
