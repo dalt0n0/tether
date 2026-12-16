@@ -283,7 +283,32 @@ ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 22px; }
 .composer-box { max-width: 940px; border: 1px solid var(--rule-2); border-radius: var(--r-lg); background: var(--sheet); transition: border-color .15s; }
 .composer-box:focus-within { border-color: var(--rule-3); }
 .composer textarea { border: 0; background: transparent; padding: 12px 14px 4px; box-shadow: none; resize: none; font-size: 14px; }
-.composer-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px 8px 14px; }
+.composer-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px 8px 8px; }
+.composer-bar .attach { padding: 4px 6px; color: var(--ink-3); } .composer-bar .attach:hover { color: var(--ink); }
+.composer-box.dropping { border-color: var(--teal); background: var(--teal-wash); }
+
+/* attached files: chips in the composer and on sent messages, thumbnails for images */
+.file-tray { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 10px 0; }
+.file-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 8px; max-width: 74ch; }
+.file-chip { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 260px; height: 44px; padding: 0 6px 0 6px;
+  background: var(--sheet-2); border: 1px solid var(--rule-2); border-radius: var(--r); color: var(--ink); text-decoration: none; }
+a.file-chip:hover { border-color: var(--rule-3); background: var(--overlay); }
+.file-chip img { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; flex: none; background: var(--ground); }
+.file-ico { width: 32px; height: 32px; flex: none; display: grid; place-items: center; color: var(--ink-3); background: var(--ground); border-radius: 3px; }
+.file-meta { display: flex; flex-direction: column; min-width: 0; padding-right: 4px; }
+.file-name { font-size: 12.5px; line-height: 16px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-sub { font-size: 11.5px; line-height: 15px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-chip.busy .file-sub { color: var(--ink-2); }
+.file-chip.busy .file-ico { animation: pulse 1.2s ease-in-out infinite; }
+.file-chip.bad { border-color: var(--red); background: var(--red-wash); }
+.file-chip.bad .file-sub, .file-chip.bad .file-ico { color: var(--red-text); }
+.file-chip.bad { height: auto; min-height: 44px; padding-top: 6px; padding-bottom: 6px; }
+.file-chip.bad .file-sub { white-space: normal; }
+.file-x { all: unset; flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 3px; color: var(--ink-3); cursor: pointer; }
+.file-x:hover { color: var(--ink); background: var(--overlay); } .file-x:focus-visible { outline: 2px solid var(--blue); }
+.file-thumb { display: block; border: 1px solid var(--rule-2); border-radius: var(--r); overflow: hidden; background: var(--sheet); line-height: 0; }
+.file-thumb:hover { border-color: var(--rule-3); }
+.file-thumb img { max-width: 280px; max-height: 180px; display: block; }
 
 /* the decision panel: a pending approval owns the bottom of the chat */
 .decision { border-top: 1px solid var(--amber); background: var(--amber-wash); padding: 14px 32px 16px; animation: rise .2s var(--ease); }

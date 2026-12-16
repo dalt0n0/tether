@@ -19,6 +19,9 @@ const P: Record<string, string> = {
   signout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
   menu: "M4 7h16M4 12h16M4 17h16",
   trash: "M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v6m4-6v6",
+  clip: "M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7",
+  file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6m-6 4h6",
+  x: "M6 6l12 12M18 6 6 18",
 };
 
 export default function Icon({ name, size = 16, className }: { name: keyof typeof P | string; size?: number; className?: string }) {

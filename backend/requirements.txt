@@ -5,4 +5,5 @@ httpx>=0.29.0
 mcp>=2.3.0
 cryptography>=51.0.1
 qrcode>=8.2
+pypdf>=7.4.0
 pyjwt[crypto]>=2.15.1

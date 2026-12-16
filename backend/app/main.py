@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, db, mcp_oauth, providers, sso, workflows
+from . import __version__, attachments, db, mcp_oauth, providers, sso, workflows
 from .agent import DEFAULTS, MODES, _is_private_url, cfg, runners
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
@@ -88,7 +88,8 @@ class GuardMiddleware:
             return await PlainTextResponse("Not found", 404)(scope, receive, send)
         if scope["type"] == "websocket":
             return await self.app(scope, receive, send)
-        if _body_too_large(scope):
+        limit = _body_limit(path)
+        if _body_too_large(scope, limit):
             return await JSONResponse({"detail": "Request too large"}, 413)(scope, receive, send)
         if not path.startswith(PUBLIC_PREFIXES) and _cross_site(scope):
             return await JSONResponse({"detail": "Cross-site request refused"}, 403)(scope, receive, send)
@@ -106,7 +107,22 @@ class GuardMiddleware:
                         h.append((k.encode(), v.encode()))
             await send(message)
 
-        return await self.app(scope, receive, send_with_headers)
+        seen = 0
+
+        async def receive_capped():
+            # Content-Length is checked above; a chunked body has none, so count what actually arrives.
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > limit:
+                    raise BodyTooLarge()
+            return message
+
+        try:
+            return await self.app(scope, receive_capped, send_with_headers)
+        except BodyTooLarge:
+            return await JSONResponse({"detail": "Request too large"}, 413)(scope, receive, send)
 
 
 app.add_middleware(GuardMiddleware)
@@ -117,11 +133,22 @@ MAX_PROMPT = 100_000  # characters in one chat message
 MAX_BODY = 2 * 1024 * 1024  # API bodies are small JSON; chat text goes over the WebSocket
 
 
-def _body_too_large(scope) -> bool:
+class BodyTooLarge(HTTPException):
+    """An HTTPException so FastAPI passes it through body parsing unchanged (anything else becomes a 400)."""
+
+    def __init__(self) -> None:
+        super().__init__(413, "Request too large")
+
+
+def _body_limit(path: str) -> int:
+    return attachments.MAX_UPLOAD + 4096 if path == "/api/attachments" else MAX_BODY
+
+
+def _body_too_large(scope, limit: int = MAX_BODY) -> bool:
     for k, v in scope.get("headers", []):
         if k.lower() == b"content-length":
             try:
-                return int(v) > MAX_BODY
+                return int(v) > limit
             except ValueError:
                 return True
     return False
@@ -518,6 +545,7 @@ async def delete_user(uid: int, user=Admin):
         raise HTTPException(400, "There must be at least one active admin")
     delete_user_sessions(uid)
     await _end_activity(uid, f"account deleted by {user['username']}")
+    db.ex("DELETE FROM attachments WHERE owner_id=? AND conversation_id IS NULL", (uid,))  # never-sent uploads
     db.ex("DELETE FROM users WHERE id=?", (uid,))
     _audit_user_admin(user, f"deleted {u['username']}")
     return {"ok": True}
@@ -1329,10 +1357,55 @@ async def delete_conversation(cid: int, user=Operator):
         await r.stop()
         runners.drop(cid)
     db.ex("DELETE FROM messages WHERE conversation_id=?", (cid,))
+    db.ex("DELETE FROM attachments WHERE conversation_id=?", (cid,))
     db.ex("DELETE FROM conversations WHERE id=?", (cid,))
     whose = "" if c["owner_id"] == user["id"] else f" (owned by {c['owner'] or 'a deleted user'})"
     db.ex("INSERT INTO audit(ts,username,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?)",
           (db.now(), user["username"], "chats", f"deleted chat {cid} \"{(c['title'] or '')[:70]}\"{whose}", "user", 1, 0))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------- attachments ----
+@app.post("/api/attachments")
+async def upload_attachment(request: Request, name: str = "", user=Operator):
+    """One file as the raw request body. It belongs to the uploader until it is sent with a message."""
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > attachments.MAX_UPLOAD:
+            raise HTTPException(413, f"Files can be up to {attachments.MAX_UPLOAD // 1024 // 1024} MB.")
+    try:
+        return await asyncio.to_thread(attachments.save, bytes(data), name[:300], user["id"])
+    except attachments.AttachmentError as e:
+        raise HTTPException(400, str(e))
+
+
+def _readable_attachment(aid: str, user: dict) -> dict:
+    a = db.one("SELECT * FROM attachments WHERE id=?", (aid,))
+    if a and a["owner_id"] != user["id"]:
+        c = db.one("SELECT owner_id FROM conversations WHERE id=?", (a["conversation_id"],)) if a["conversation_id"] else None
+        if not c or not _may_read(c, user):
+            a = None
+    if not a:
+        raise HTTPException(404)
+    return a
+
+
+@app.get("/api/attachments/{aid}")
+def get_attachment(aid: str, download: bool = False, user=User):
+    a = _readable_attachment(aid, user)
+    # Only the four raster image types are ever shown inline (checked from their bytes at upload); anything
+    # else downloads, so a file can't run as a page on this origin.
+    inline = a["kind"] == "image" and not download
+    disposition = "inline" if inline else f"attachment; filename*=UTF-8''{quote(a['name'])}"
+    return Response(a["data"], media_type=a["mime"] if inline else "application/octet-stream",
+                    headers={"Content-Disposition": disposition, "Cache-Control": "private, max-age=86400"})
+
+
+@app.delete("/api/attachments/{aid}")
+def delete_attachment(aid: str, user=Operator):
+    """Remove an upload that hasn't been sent yet (the x on the file before sending)."""
+    db.ex("DELETE FROM attachments WHERE id=? AND owner_id=? AND conversation_id IS NULL", (aid, user["id"]))
     return {"ok": True}
 
 
@@ -1383,11 +1456,20 @@ async def ws_conversation(ws: WebSocket, cid: int):
                 if t in ("user_message", "approval", "stop") and not (owner and has_role(user, "operator")):
                     await ws.send_json({"type": "error", "message": "Only the person who started this chat can use it."})
                     continue
-                if t == "user_message" and isinstance(msg.get("text"), str) and msg["text"].strip():
+                files = msg.get("attachments") or []
+                if t == "user_message" and isinstance(msg.get("text"), str) and (msg["text"].strip() or files):
                     if len(msg["text"]) > MAX_PROMPT:
                         await ws.send_json({"type": "error", "message": f"Messages are limited to {MAX_PROMPT:,} characters."})
                         continue
-                    runner.submit(msg["text"], user["username"])
+                    if runner.running:
+                        await ws.send_json({"type": "error", "message": "The agent is already working in this conversation."})
+                        continue
+                    try:
+                        refs = attachments.claim(files, user["id"], cid) if files else []
+                    except attachments.AttachmentError as e:
+                        await ws.send_json({"type": "error", "message": str(e)})
+                        continue
+                    runner.submit(msg["text"], user["username"], refs)
                 elif t == "approval" and isinstance(msg.get("approval_id"), str):
                     fb, edited = msg.get("feedback"), msg.get("edited_command")
                     runner.resolve_approval(msg["approval_id"], {

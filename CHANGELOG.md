@@ -6,6 +6,28 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+### Added
+
+- **File attachments in chat.** Images, PDFs, Word, Excel and PowerPoint files, and text files (logs, scripts,
+  CSV, `.reg` exports) can go with a message: the paperclip button, a pasted screenshot, or files dropped on the
+  message box. Up to 10 per message.
+  - Images reach every provider as images. PDFs reach the Anthropic API as PDFs. For every other provider, Hatz
+    included, Tether sends the text extracted from the PDF, since Hatz refuses PDF documents. Office and text
+    files are sent as their text.
+  - Files are checked from their contents, not their names. Only PNG, JPEG, GIF and WebP images are ever shown
+    in the page; every other file downloads.
+  - Files are stored with the chat and deleted with it. Uploads that are never sent are removed after a day.
+  - When a long chat runs short of context, older files are left out before the current message's files.
+
+### Security
+
+- Request size limits now also apply to bodies sent without a `Content-Length` header (chunked uploads). Before,
+  only the declared length was checked.
+
+### Dependencies
+
+- Added `pypdf` (pure Python) to read the text in PDFs.
+
 ## [1.0.0] - 2026-12-16
 
 The first stable release.

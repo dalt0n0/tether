@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, role TEXT NOT NULL,
   content TEXT NOT NULL, meta TEXT, created_at REAL);
 CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, conversation_id INTEGER, name TEXT NOT NULL, mime TEXT NOT NULL,
+  kind TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, text TEXT, pages INTEGER, cost INTEGER NOT NULL,
+  created_at REAL);
+CREATE INDEX IF NOT EXISTS ix_attachments_conv ON attachments(conversation_id);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, username TEXT, conversation_id INTEGER,
   host TEXT, tool TEXT NOT NULL, command TEXT, risk TEXT, decision TEXT NOT NULL,

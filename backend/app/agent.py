@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from . import db, providers
+from . import attachments, db, providers
 from .mcp_manager import mcp, tool_name as mcp_tool_name
 from .remote import remote
 from .safety import DEFAULT_ALWAYS_CONFIRM, always_confirm_match, classify_powershell
@@ -251,13 +251,13 @@ class ConversationRunner:
         db.ex("UPDATE conversations SET updated_at=? WHERE id=?", (db.now(), self.conv_id))
 
     # ---- public API
-    def submit(self, text: str, username: str) -> None:
+    def submit(self, text: str, username: str, files: list[dict] | None = None) -> None:
         if self.running:
             raise RuntimeError("The agent is already working in this conversation.")
         self.username = username
         self.cancel_event = asyncio.Event()
         self.turn_events = []
-        self.task = asyncio.create_task(self._turn(text))
+        self.task = asyncio.create_task(self._turn(text, files or []))
 
     async def stop(self) -> None:
         self.cancel_event.set()
@@ -277,15 +277,16 @@ class ConversationRunner:
             fut.set_result(decision)
 
     # ---- the loop
-    async def _turn(self, text: str) -> None:
+    async def _turn(self, text: str, files: list[dict]) -> None:
         self.emit({"type": "turn_start"})
         try:
             self._load()
-            self._append("user", [{"type": "text", "text": text}])
+            self._append("user", files + ([{"type": "text", "text": text}] if text.strip() else []))
             conv = self.conv()
             if conv["title"] in ("New conversation", ""):
-                db.ex("UPDATE conversations SET title=? WHERE id=?", (text.strip().splitlines()[0][:70], self.conv_id))
-                self.emit({"type": "title", "title": text.strip().splitlines()[0][:70]})
+                title = (text.strip().splitlines() or [", ".join(f["name"] for f in files)])[0][:70]
+                db.ex("UPDATE conversations SET title=? WHERE id=?", (title, self.conv_id))
+                self.emit({"type": "title", "title": title})
             for _step in range(int(cfg("max_steps"))):
                 conv = self.conv()
                 reply = await self._call_model(conv)
@@ -400,10 +401,22 @@ class ConversationRunner:
             out.append({**m, "content": blocks})
         return out
 
+    @staticmethod
+    def _size(m: dict) -> int:
+        """Characters this message costs in the context; a stored file counts as its estimated size, not its reference."""
+        if not isinstance(m.get("content"), list):
+            return len(json.dumps(m))
+        files = [b for b in m["content"] if isinstance(b, dict) and b.get("type") == "attachment"]
+        return len(json.dumps(m)) + sum(int(b.get("cost") or 0) for b in files)
+
     def _context_messages(self, conv: dict, conn: dict) -> list[dict]:
+        native_pdf = providers.KINDS[conn["kind"]]["api"] == "anthropic" and conn["kind"] != "hatz"
+        return attachments.expand(self._trimmed(conv, conn), native_pdf)
+
+    def _trimmed(self, conv: dict, conn: dict) -> list[dict]:
         msgs = self._flatten_server_tools(self._load())
         budget = providers.context_window(conn, conv["model"]) * 3  # ~chars
-        total = sum(len(json.dumps(m)) for m in msgs)
+        total = sum(self._size(m) for m in msgs)
         if total <= budget:
             return msgs
         # Trim old tool outputs (keep the last 6 messages intact).
@@ -418,6 +431,22 @@ class ConversationRunner:
                     new_content.append(b)
                 m = {**m, "content": new_content}
             out.append(m)
+        # Then older files, oldest first. The files the engineer sent with the current question always go.
+        last_user = max((i for i, m in enumerate(out) if m["role"] == "user" and isinstance(m.get("content"), list)
+                         and any(isinstance(b, dict) and b.get("type") != "tool_result" for b in m["content"])),
+                        default=-1)
+        for i, m in enumerate(out):
+            if total <= budget:
+                break
+            if i >= last_user or not isinstance(m.get("content"), list):
+                continue
+            new_content = []
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "attachment" and total > budget:
+                    total -= int(b.get("cost") or 0)
+                    b = attachments.placeholder(b)
+                new_content.append(b)
+            out[i] = {**m, "content": new_content}
         return out
 
     async def _call_model(self, conv: dict) -> providers.Reply:

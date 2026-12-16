@@ -291,6 +291,11 @@ def _result_text(b: dict) -> str:
     return str(c or "")
 
 
+def _data_url(b: dict) -> str:
+    src = b.get("source") or {}
+    return f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
+
+
 def _to_chat(system: str, messages: list[dict]) -> list[dict]:
     out: list[dict] = [{"role": "system", "content": system}]
     for m in messages:
@@ -311,7 +316,10 @@ def _to_chat(system: str, messages: list[dict]) -> list[dict]:
                     out.append({"role": "tool", "tool_call_id": b["tool_use_id"],
                                 "content": ("ERROR: " + content) if b.get("is_error") else content})
             text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
-            if text:
+            images = [{"type": "image_url", "image_url": {"url": _data_url(b)}} for b in blocks if b.get("type") == "image"]
+            if images:  # parts only when needed: some local servers accept nothing but a plain string
+                out.append({"role": "user", "content": images + ([{"type": "text", "text": text}] if text else [])})
+            elif text:
                 out.append({"role": "user", "content": text})
     return out
 
@@ -475,6 +483,10 @@ def _to_converse(messages: list[dict]) -> list[dict]:
             t = b.get("type")
             if t == "text" and b.get("text"):
                 content.append({"text": b["text"]})
+            elif t == "image":
+                src = b.get("source") or {}
+                content.append({"image": {"format": src.get("media_type", "image/png").split("/")[-1],
+                                          "source": {"bytes": src.get("data", "")}}})
             elif t == "tool_use":
                 content.append({"toolUse": {"toolUseId": b["id"], "name": b["name"], "input": b.get("input") or {}}})
             elif t == "tool_result":
@@ -549,8 +561,11 @@ def _to_responses(messages: list[dict]) -> list[dict]:
                     items.append({"type": "function_call_output", "call_id": b["tool_use_id"],
                                   "output": ("ERROR: " + content) if b.get("is_error") else content})
             text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            parts = [{"type": "input_image", "image_url": _data_url(b)} for b in blocks if b.get("type") == "image"]
             if text:
-                items.append({"role": "user", "content": [{"type": "input_text", "text": text}]})
+                parts.append({"type": "input_text", "text": text})
+            if parts:
+                items.append({"role": "user", "content": parts})
     return items
 
 

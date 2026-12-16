@@ -82,6 +82,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | Area | Details |
 |---|---|
 | **Chat agent** | Streams answers. Calls tools in a loop until it's done. Model, approval mode and attached server can be changed per conversation. |
+| **Attachments** | Attach images, PDFs, Word, Excel, PowerPoint and text files (logs, scripts, CSV, `.reg` exports) with the paperclip, by pasting a screenshot, or by dropping them on the message box. See [Attaching files](#attaching-files). |
 | **Model selector** | Lists the models of every connection you can use, grouped by connection and searchable. Each chat remembers its connection and model. On Hatz the aliases `sonnet` / `opus` / `haiku` also work. |
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
@@ -396,6 +397,24 @@ accounts or route requests through those plans. Use an Anthropic API key (or Hat
 
 On first start after upgrading, an existing `HATZ_API_KEY` (or a key saved in the old Settings page) becomes a
 shared Hatz connection automatically.
+
+## Attaching files
+
+Files go with a message: the paperclip in the message box, a pasted screenshot, or files dropped on the box.
+Up to 10 per message. Tether works out what each file is from its contents, not its name, and stores it in the
+database with the chat; deleting the chat deletes its files.
+
+| File | Limit | What the model receives |
+|---|---|---|
+| Images (PNG, JPEG, GIF, WebP) | 3.75 MB | The image itself, on every provider. The model must support images: most current Claude, GPT and Gemini models do, many local models don't. |
+| PDF | 20 MB, 100 pages | **Anthropic API:** the PDF itself, read as text and as page images. **Everyone else, Hatz included:** the text in it, page by page (Hatz refuses PDF documents). A scanned PDF has no text, so attach screenshots of its pages instead. |
+| Word, Excel, PowerPoint (`.docx`, `.xlsx`, `.pptx`) | 20 MB | The text: paragraphs, each sheet as tab-separated rows, each slide in order. Older `.doc` / `.xls` / `.ppt` files must be saved in the newer format first. |
+| Text (logs, scripts, CSV, JSON, XML, `.reg`, config files…) | 2 MB | The text, as UTF-8, UTF-16 or Windows-1252. |
+
+Text from one file is cut at 400,000 characters. Files sent in earlier messages go with each later request, so a
+long chat that runs short of context leaves out the oldest files first (named, so the model knows they were
+there); the files in your latest message always go. Images open full size from the chat; other files download.
+Anyone who may read a chat (its owner, and admins) may open its files.
 
 ## Develop locally
 

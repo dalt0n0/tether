@@ -6,10 +6,11 @@ import { api, Conversation, fmtTime, Host, Mode, wsUrl } from "../api";
 import ModelSelect, { lastModel } from "../components/ModelSelect";
 import ToolCard, { Approval, ApprovalCard, nodeFor, ToolItem } from "../components/ToolCard";
 import Icon from "../components/Icon";
+import { ACCEPT, FileRef, forgetUpload, Pending, PendingFiles, SentFiles, uploadFile } from "../components/Attachments";
 import { useMe } from "../me";
 
 type Item =
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; files?: FileRef[] }
   | { kind: "assistant"; text: string; live?: boolean }
   | { kind: "notice"; text: string; error?: boolean }
   | ToolItem;
@@ -25,8 +26,14 @@ function itemsFromMessages(messages: any[]): Item[] {
   // A Map, not an object: tool ids come from the model, and an id such as __proto__ must stay a plain key.
   const byId = new Map<string, ToolItem>();
   for (const m of messages) {
+    if (m.role === "user") {
+      // One step per typed message: its files, then its text (tool results in the same message come after).
+      const files = (m.content as any[]).filter((b) => b.type === "attachment") as FileRef[];
+      const text = (m.content as any[]).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      if (files.length || text) items.push({ kind: "user", text, files });
+    }
     for (const b of m.content as any[]) {
-      if (m.role === "user" && b.type === "text") items.push({ kind: "user", text: b.text });
+      if (m.role === "user" && (b.type === "text" || b.type === "attachment")) continue;
       else if (b.type === "text" && b.text) items.push({ kind: "assistant", text: b.text });
       else if (b.type === "tool_use" || b.type === "server_tool_use") {
         const t: ToolItem = { kind: "tool", id: b.id, name: b.name, input: b.input, status: "done" };
@@ -59,10 +66,13 @@ export default function Chat() {
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   const [running, setRunning] = useState(false);
   const [input, setInput] = useState("");
+  const [files, setFiles] = useState<Pending[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [tokens, setTokens] = useState({ in: 0, out: 0 });
   const [filter, setFilter] = useState("");
   const wsRef = useRef<WebSocket | null>(null);
-  const pendingSend = useRef<string | null>(null);
+  const pendingSend = useRef<{ text: string; files: FileRef[] } | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -89,7 +99,7 @@ export default function Chat() {
     const initial = sessionStorage.getItem(`hz-initial-${cid}`); // set by the Ctrl+K command bar
     if (initial) {
       sessionStorage.removeItem(`hz-initial-${cid}`);
-      pendingSend.current = initial;
+      pendingSend.current = { text: initial, files: [] };
     }
     api(`/api/conversations/${cid}`).then((c) => {
       setConv(c);
@@ -99,11 +109,11 @@ export default function Chat() {
         wsRef.current = ws;
         ws.onmessage = (e) => handle(JSON.parse(e.data));
         ws.onopen = () => {
-          const text = pendingSend.current;
-          if (text) {
+          const p = pendingSend.current;
+          if (p) {
             pendingSend.current = null;
-            setItems((its) => [...its, { kind: "user", text }]);
-            ws.send(JSON.stringify({ type: "user_message", text }));
+            setItems((its) => [...its, { kind: "user", text: p.text, files: p.files }]);
+            ws.send(JSON.stringify({ type: "user_message", text: p.text, attachments: p.files.map((f) => f.id) }));
           }
         };
         ws.onclose = () => {
@@ -203,7 +213,41 @@ export default function Chat() {
     return c;
   };
 
-  const sendText = async (text: string) => {
+  const addFiles = (list: FileList | File[] | null) => {
+    const picked = Array.from(list || []);
+    if (!picked.length) return;
+    const room = Math.max(0, 10 - files.length);
+    const added: Pending[] = picked.map((f, i) => ({
+      key: `${Date.now()}-${i}-${f.name}`, name: f.name || "pasted-image.png", size: f.size,
+      error: i >= room ? "Up to 10 files can go with one message." : undefined,
+    }));
+    setFiles((fs) => [...fs, ...added]);
+    added.forEach((p, i) => {
+      if (p.error) return;
+      uploadFile(picked[i])
+        .then((ref) => setFiles((fs) => {
+          if (!fs.some((x) => x.key === p.key)) { forgetUpload(ref.id); return fs; } // removed while uploading
+          return fs.map((x) => (x.key === p.key ? { ...x, ref } : x));
+        }))
+        .catch((e) => setFiles((fs) => fs.map((x) => (x.key === p.key ? { ...x, error: e.message } : x))));
+    });
+  };
+  const removeFile = (key: string) => {
+    const f = files.find((x) => x.key === key);
+    if (f?.ref) forgetUpload(f.ref.id);
+    setFiles((fs) => fs.filter((x) => x.key !== key));
+  };
+  const uploading = files.some((f) => !f.ref && !f.error);
+  const ready = files.filter((f) => f.ref).map((f) => f.ref!);
+  const canSend = (!!input.trim() || ready.length > 0) && !uploading && !running;
+  const submit = () => {
+    if (!canSend) return;
+    sendText(input, ready);
+    setInput("");
+    setFiles([]); // refused files go too: their message is on the chip, and they were never stored
+  };
+
+  const sendText = async (text: string, attached: FileRef[] = []) => {
     // Slash commands
     const [cmd, ...rest] = text.trim().split(/\s+/);
     const arg = rest.join(" ");
@@ -224,13 +268,13 @@ export default function Chat() {
     if (cmd === "/stop") return wsRef.current?.send(JSON.stringify({ type: "stop" }));
 
     if (!conv) {
-      pendingSend.current = text; // sent once the new conversation's socket opens
+      pendingSend.current = { text, files: attached }; // sent once the new conversation's socket opens
       await newChat();
       return;
     }
-    setItems((its) => [...its, { kind: "user", text }]);
+    setItems((its) => [...its, { kind: "user", text, files: attached }]);
     stick.current = true;
-    const send = () => wsRef.current?.send(JSON.stringify({ type: "user_message", text }));
+    const send = () => wsRef.current?.send(JSON.stringify({ type: "user_message", text, attachments: attached.map((f) => f.id) }));
     if (wsRef.current?.readyState === WebSocket.OPEN) send();
     else wsRef.current?.addEventListener("open", send, { once: true });
   };
@@ -346,7 +390,8 @@ export default function Chat() {
                 <div key={i} className={"step user-step" + lit}>
                   <span className="node user" />
                   <div className="who">{conv?.owner && !mine ? conv.owner : me?.display_name || me?.username || "You"}</div>
-                  <div className="msg user">{it.text}</div>
+                  <SentFiles files={it.files || []} />
+                  {it.text && <div className="msg user">{it.text}</div>}
                 </div>
               );
             if (it.kind === "assistant")
@@ -398,24 +443,35 @@ export default function Chat() {
         ) : !canRun ? <div className="composer readonly">{!mine
           ? `This is ${conv?.owner || "someone else"}'s chat. You can read it; only they can use it.`
           : "Your account is view-only. Ask an admin for the operator role to run the agent."}</div> : <div className="composer">
-          <div className="composer-box">
+          <div className={"composer-box" + (dragging ? " dropping" : "")}
+            onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+            onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); } }}>
+          <PendingFiles files={files} onRemove={removeFile} />
           <textarea
             aria-label="Message to the agent"
             placeholder={conv?.host_name ? `Ask about ${conv.host_name}…  (/help for commands)` : "Describe the problem…  (/connect <server> attaches one)"}
             value={input}
             rows={Math.min(8, Math.max(2, input.split("\n").length))}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => {
+              if (e.clipboardData.files.length) {
+                e.preventDefault(); // a pasted screenshot or copied file becomes an attachment
+                addFiles(e.clipboardData.files);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                if (input.trim() && !running) {
-                  sendText(input);
-                  setInput("");
-                }
+                submit();
               }
             }}
           />
           <div className="composer-bar">
+            <input ref={fileInput} type="file" multiple accept={ACCEPT} hidden
+              onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
+            <button className="btn ghost small attach" title="Attach images, PDFs, Office or text files (or paste or drop them here)"
+              aria-label="Attach files" onClick={() => fileInput.current?.click()}><Icon name="clip" size={15} /></button>
             <span className="muted small tnum">
               {tokens.in + tokens.out > 0 ? `${tokens.in.toLocaleString()} in · ${tokens.out.toLocaleString()} out tokens this session` : "Enter sends · Shift+Enter for a new line"}
             </span>
@@ -423,7 +479,7 @@ export default function Chat() {
             {running ? (
               <button className="btn danger small" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}><Icon name="stop" size={13} /> Stop</button>
             ) : (
-              <button className="btn primary small" disabled={!input.trim()} onClick={() => { sendText(input); setInput(""); }}>Send <Icon name="send" size={13} /></button>
+              <button className="btn primary small" disabled={!canSend} title={uploading ? "Waiting for files to finish uploading" : undefined} onClick={submit}>Send <Icon name="send" size={13} /></button>
             )}
           </div>
           </div>

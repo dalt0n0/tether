@@ -34,6 +34,7 @@ jobs:
           python tests/test_fetch.py
           python tests/test_multiuser.py
           python tests/test_local_providers.py
+          python tests/test_attachments.py
       - name: Dependency vulnerabilities
         run: pip-audit -r requirements.txt
       - name: Static analysis
