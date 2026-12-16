@@ -82,6 +82,9 @@ export interface Conversation {
   host_id: number | null;
   host_name?: string | null;
   web_search?: number | boolean;
+  connection_id?: number | null;
+  owner?: string | null;
+  mine?: boolean;
   updated_at: number;
   running?: boolean;
 }

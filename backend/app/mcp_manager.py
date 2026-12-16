@@ -16,6 +16,7 @@ from .security import decrypt
 class McpServerState:
     id: int
     name: str
+    owner_id: int | None = None  # None = shared with everyone
     status: str = "stopped"  # stopped | starting | needs_auth | ready | error
     error: str = ""
     auth_url: str = ""
@@ -43,7 +44,7 @@ class McpManager:
         row = db.one("SELECT * FROM mcp_servers WHERE id=?", (server_id,))
         if not row:
             raise RuntimeError("MCP server not found")
-        st = McpServerState(id=row["id"], name=row["name"], status="starting")
+        st = McpServerState(id=row["id"], name=row["name"], owner_id=row.get("owner_id"), status="starting")
         self.servers[server_id] = st
         ready = asyncio.Event()
         st.task = asyncio.create_task(self._run(row, st, ready))
@@ -120,8 +121,11 @@ class McpManager:
         for sid in list(self.servers):
             await self.stop(sid)
 
-    def all_tools(self) -> list[tuple[McpServerState, object]]:
-        return [(st, t) for st in self.servers.values() if st.status == "ready" for t in st.tools]
+    def all_tools(self, owner_id: int | None = None, everyone: bool = False) -> list[tuple[McpServerState, object]]:
+        """Tools one person's agent may use: the shared servers plus their own."""
+        return [(st, t) for st in self.servers.values()
+                if st.status == "ready" and (everyone or st.owner_id is None or st.owner_id == owner_id)
+                for t in st.tools]
 
     async def call(self, st: McpServerState, tool: str, args: dict) -> tuple[str, bool]:
         if not st.session:

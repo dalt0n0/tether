@@ -16,14 +16,14 @@ CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hosts (
-  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, address TEXT NOT NULL,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL,
   transport TEXT NOT NULL DEFAULT 'winrm', port INTEGER, username TEXT,
   secret_enc TEXT, ssh_key_enc TEXT, auth TEXT NOT NULL DEFAULT 'negotiate',
   use_ssl INTEGER NOT NULL DEFAULT 1, verify_cert INTEGER NOT NULL DEFAULT 1,
   shell TEXT NOT NULL DEFAULT 'powershell', tags TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
   default_mode TEXT, last_info TEXT, host_key TEXT, configuration_name TEXT, created_at REAL);
 CREATE TABLE IF NOT EXISTS mcp_servers (
-  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, transport TEXT NOT NULL,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL,
   command TEXT, args TEXT NOT NULL DEFAULT '[]', env_enc TEXT, url TEXT, headers_enc TEXT,
   enabled INTEGER NOT NULL DEFAULT 1, created_at REAL);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -41,6 +41,9 @@ CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit(ts);
 CREATE TABLE IF NOT EXISTS usage (
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, conversation_id INTEGER, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS provider_connections (
+  id INTEGER PRIMARY KEY, owner_id INTEGER, kind TEXT NOT NULL, label TEXT, secret_enc TEXT, base_url TEXT,
+  meta TEXT, created_at REAL, updated_at REAL);
 CREATE TABLE IF NOT EXISTS workflows (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT 'General', prompt TEXT NOT NULL, requires_host INTEGER NOT NULL DEFAULT 1,
@@ -84,6 +87,13 @@ MIGRATIONS = [
     ("sessions", "method", "TEXT NOT NULL DEFAULT 'password'"),
     # Hatz models search on almost every turn whenever the tool is offered, so it is opt-in per chat.
     ("conversations", "web_search", "INTEGER NOT NULL DEFAULT 0"),
+    # Per-user ownership: chats, connect-back sessions and personal MCP servers belong to one person.
+    ("conversations", "owner_id", "INTEGER"),
+    ("conversations", "connection_id", "INTEGER"),
+    ("hosts", "owner_id", "INTEGER"),
+    ("mcp_servers", "owner_id", "INTEGER"),  # NULL = shared (admin-managed)
+    ("usage", "user_id", "INTEGER"),
+    ("usage", "provider", "TEXT"),
 ]
 
 
@@ -92,6 +102,32 @@ def _migrate(c: sqlite3.Connection) -> None:
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
+            if (table, col) == ("conversations", "owner_id"):
+                c.execute("UPDATE conversations SET owner_id=(SELECT id FROM users WHERE username=conversations.created_by)")
+    for table in ("hosts", "mcp_servers"):
+        _names_per_owner(c, table)
+        c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{table}_owner_name ON {table}(owner_id, name)")
+
+
+def _names_per_owner(c: sqlite3.Connection, table: str) -> None:
+    """Names used to be unique across everyone; now servers and MCP connections belong to one person, so two
+    people can each have a 'DC01' or a 'github'. SQLite can't drop a column constraint, so rebuild the table."""
+    sql = (c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() or [""])[0]
+    if "name TEXT UNIQUE" not in sql:
+        return
+    cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+    new_sql = sql.replace(f"CREATE TABLE {table}", f"CREATE TABLE {table}_new", 1).replace(
+        "name TEXT UNIQUE NOT NULL", "name TEXT NOT NULL")
+    c.execute("BEGIN")
+    try:
+        c.execute(new_sql)
+        c.execute(f"INSERT INTO {table}_new({','.join(cols)}) SELECT {','.join(cols)} FROM {table}")
+        c.execute(f"DROP TABLE {table}")
+        c.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
 
 
 def q(sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:

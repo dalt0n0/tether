@@ -1,9 +1,10 @@
 # Tether
 
-A self-hosted web app for running an AI operations agent on top of the **Hatz AI API**: a model picker,
-agentic troubleshooting with approval modes, MCP tools (with OAuth), charts, an audit log, multiple users
-with roles and Entra ID sign-in, and **ephemeral, encrypted connect-back PowerShell sessions** to servers
-outside your network.
+A self-hosted web app for running an AI operations agent on the model provider of your choice (**Hatz AI,
+the Anthropic API, the OpenAI API, OpenRouter, or a ChatGPT Plus/Pro plan**): agentic troubleshooting with
+approval modes, MCP tools (with OAuth), charts, an admin panel with an audit log and usage per person,
+multiple users with roles and Entra ID sign-in, and **ephemeral, encrypted connect-back PowerShell sessions**
+to servers outside your network.
 
 ```
 Engineer's browser ──HTTPS──┐                        ┌── Server: elevated PowerShell window
@@ -11,7 +12,7 @@ Engineer's browser ──HTTPS──┐                        ┌── Server:
               your reverse proxy (Traefik, nginx...: TLS, public name, rate limits)
                             │  HTTPS with a pinned certificate (BACKEND_TLS=1) or HTTP on a trusted network
                             ▼
-                    Tether (FastAPI + React, port 8000) ──► Hatz AI (ai.hatz.ai/v1/anthropic)
+                    Tether (FastAPI + React, port 8000) ──► model provider (Hatz, Anthropic, OpenAI, OpenRouter, ChatGPT)
                       agent loop · approvals · audit (SQLite) · MCP (stdio / HTTP + OAuth) · users
 ```
 
@@ -46,14 +47,15 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | Area | Details |
 |---|---|
 | **Chat agent** | Streams answers. Calls tools in a loop until it's done. Model, approval mode and attached server can be changed per conversation. |
-| **Model selector** | Lists your tenant's models from `GET /v1/chat/models`, grouped by developer and searchable. The aliases `sonnet` / `opus` / `haiku` also work. |
+| **Model selector** | Lists the models of every connection you can use, grouped by connection and searchable. Each chat remembers its connection and model. On Hatz the aliases `sonnet` / `opus` / `haiku` also work. |
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
 | **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, deny with a note to the agent, or allow every command on that server for the rest of the chat. |
 | **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Only servers with a live session are shown; nothing about them is kept for reuse. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
-| **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. |
+| **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. Each person's chats, sessions and personal MCP servers are their own. |
+| **Admin panel** | Users, model providers, shared MCP servers, every active session (with *End session*), usage per person and model, the audit log, Entra ID sign-in and agent settings, in one place. |
 | **Visualisation** | The agent can draw bar, line, area, pie, gauge and table charts inline (`render_chart`). The dashboard shows tokens per day and model, commands per day and host, approval decisions and live sessions. |
 | **MCP** | Stdio servers (`npx` / `uvx`, run inside the container) or streamable HTTP servers. HTTP servers can use **OAuth with auto-discovery** (see below), API-key headers or no auth. Their tools appear to the agent as `mcp__server__tool`. Tools marked read-only skip approval. |
 | **Audit log** | Every command and every session start and end: who, which server, from which IP, risk, decision, result, duration and output. Filterable, with CSV export. |
@@ -71,7 +73,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 - Server ↔ proxy (internet): TLS 1.2/1.3 only, AEAD/ECDHE cipher suites, HSTS, a public CA certificate.
 - Proxy ↔ Tether: set `BACKEND_TLS=1` so this hop is HTTPS too, with Tether's own certificate pinned by the
   proxy (see "Reverse proxy with Traefik"). Without it, this hop is plain HTTP.
-- Tether ↔ Hatz, Entra ID and HTTP MCP servers: HTTPS with normal certificate validation.
+- Tether ↔ model providers, Entra ID and HTTP MCP servers: HTTPS with normal certificate validation.
 - The proxy terminates TLS, so it sees traffic in the clear: run it on a host you trust as much as Tether.
 - The connect script uses .NET's normal certificate validation, which can't be turned off from the server.
 - `PUBLIC_URL` must be `https://`. The app refuses to issue connect commands otherwise.
@@ -96,7 +98,8 @@ There is no persistence, service, scheduled task or stored secret on the server.
 - The OpenAPI docs are turned off.
 
 **Data at rest**
-- MCP env vars and headers, OAuth tokens, 2FA secrets and the Hatz key override are encrypted with Fernet
+- Provider API keys and ChatGPT tokens, the Entra client secret, MCP env vars and headers, OAuth tokens and
+  2FA secrets are encrypted with Fernet
   (AES-128-CBC + HMAC-SHA256), using a key derived from `SECRET_KEY`.
 - Conversations and the audit log (including command output) are stored unencrypted in SQLite, readable by
   anyone with root on the host. Put the data volume on encrypted storage if that matters to you.
@@ -119,13 +122,23 @@ There is no persistence, service, scheduled task or stored secret on the server.
 
 ## Users and roles
 
-The account from `ADMIN_USERNAME`/`ADMIN_PASSWORD` is the first admin. Admins add people under **Users**:
+The account from `ADMIN_USERNAME`/`ADMIN_PASSWORD` is the first admin. Admins add people under **Admin > Users**:
 
 | Role | Can |
 |---|---|
-| viewer | See conversations, sessions, dashboards and the audit log. Runs nothing. |
-| operator | Chat with the agent, approve commands, use the console, create connect commands. |
-| admin | Everything, plus users, server settings and MCP servers. |
+| viewer | Sign in and see their own dashboard. Runs nothing. |
+| operator | Chat with the agent, approve commands, use the console, create connect commands, add their own MCP servers. |
+| admin | Everything, plus the admin panel. |
+
+What belongs to whom:
+- **Chats** belong to the person who started them. Only they can send messages, approve commands or stop the
+  agent in them. Admins can read anyone's chat (*Everyone's chats* in the chat list) but can't act in it.
+- **Sessions** belong to the person who created the connect command. Only they see the server, attach it to a
+  chat or open its console. Admins see every live session under **Admin > Active sessions** and can end any.
+- **MCP servers**: admins add shared servers everyone's agent can use. Operators can add their own remote
+  (HTTPS) servers under **Settings > My MCP servers**, signed in with their own account; local (stdio) servers
+  and internal addresses are admin-only, since they'd run in or reach from the Tether host.
+- **Usage** (tokens, model calls, chats, commands, denials) is recorded per person; admins see it under **Admin > Usage**.
 
 - A new account gets a one-time password, shown once. At first sign-in the person must choose their own (12+ characters), then set up two-factor if `REQUIRE_MFA` is on.
 - Reset password and reset two-factor sign the person out everywhere. Disabling an account signs it out and blocks sign-in; delete keeps their audit history.
@@ -142,14 +155,13 @@ The account from `ADMIN_USERNAME`/`ADMIN_PASSWORD` is the first admin. Admins ad
    `Tether.Admin`, `Tether.Operator`, `Tether.Viewer`.
 4. **Enterprise applications** > Tether > **Properties**: *Assignment required* = Yes. Then **Users and groups**:
    assign people or groups to a role.
-5. Put the values in `.env` on the Tether host and rerun `bash deploy/install.sh`:
-   ```
-   ENTRA_TENANT_ID=<Directory (tenant) ID>
-   ENTRA_CLIENT_ID=<Application (client) ID>
-   ENTRA_CLIENT_SECRET=<the secret>
-   ```
-6. Sign in with Microsoft once it works, then set `PASSWORD_LOGIN=admins` so only admins can still use a Tether
-   password (keep one local admin with two-factor as break-glass).
+5. In Tether, **Admin > Sign-in**: enter the tenant ID, client ID and secret, tick *Show "Sign in with
+   Microsoft"* and save. The page shows the exact redirect URI to register. The secret is stored encrypted.
+6. Sign in with Microsoft once it works, then set *Password sign-in* to *Admins only* so only admins can still use
+   a Tether password (keep one local admin with two-factor as break-glass).
+
+Older installs that set `ENTRA_*` and `PASSWORD_LOGIN` in `.env` keep working: those values are used until an
+admin saves the Sign-in page, after which the in-app settings win and the `.env` lines can be removed.
 
 How accounts are matched:
 - Each person is tied to their immutable Entra object ID. On their first Microsoft sign-in, an existing Tether
@@ -272,7 +284,7 @@ Other proxies work the same way: route the public paths above to Tether, pass We
 - [ ] `REQUIRE_MFA=true`, and every account has two-factor set up (or signs in with Entra ID).
 - [ ] `BACKEND_TLS=1`, with the certificate pinned in the proxy.
 - [ ] `ADMIN_ALLOWED_CIDRS` lists only your networks, unless you use the UI without a VPN as described above.
-- [ ] A host or network firewall in front of the machine as well: allow 8000 from the proxy only. If you can, allow outbound only to `ai.hatz.ai`, `login.microsoftonline.com` and your MCP servers.
+- [ ] A host or network firewall in front of the machine as well: allow 8000 from the proxy only. If you can, allow outbound only to your model providers (e.g. `ai.hatz.ai`, `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, `auth.openai.com`), `login.microsoftonline.com` and your MCP servers.
 - [ ] Keep the host and image up to date: `git pull && bash deploy/install.sh`.
 - [ ] Back up the `tether-data` volume **together with `.env`** (without the same `SECRET_KEY`, encrypted values can't be read).
 - [ ] Optional: a geo-IP or CrowdSec middleware in front of the public routers.
@@ -304,13 +316,37 @@ and the redirect URI shown in the dialog. Enter its client ID, and secret if it 
 *use your own client ID*. Scopes are optional; without them Tether asks for what the server advertises.
 *Re-authenticate* clears tokens and signs in again.
 
-## How it talks to Hatz
+## Model providers
 
-Chat uses Hatz's **Anthropic-compatible route**, `POST https://ai.hatz.ai/v1/anthropic/v1/messages`. Per
-Hatz's docs, that route takes any model enabled for your tenant and supports client-executed tools
-(`tool_use` / `tool_result`), which an agent loop needs. The native `/v1/chat/completions` only runs Hatz's
-server-side tools. Models come from `GET /v1/chat/models` with the `X-API-Key` header. If streaming fails for
-a model, the app switches that model to non-streaming responses.
+An admin chooses, under **Admin > Model providers**, who supplies the models:
+
+- **Shared connection**: the admin adds one or more connections (an API key, stored encrypted) and everyone uses
+  them. Usage is billed to that key.
+- **Each person brings their own**: people add their own connection under **Settings > Model provider**. The
+  admin picks which providers are allowed. Shared connections aren't used in this mode.
+
+| Provider | How Tether calls it | Notes |
+|---|---|---|
+| Hatz AI | Anthropic-compatible route `/v1/anthropic/v1/messages`; models from `/v1/chat/models` | Any model enabled for your tenant. Web search available. |
+| Anthropic API | `api.anthropic.com/v1/messages`; models from `/v1/models` | Web search available. |
+| OpenAI API | Chat Completions; models from `/v1/models` (chat models only) | |
+| OpenRouter | Chat Completions at `openrouter.ai/api/v1` | Only models that support tool calls are listed. |
+| ChatGPT plan | Responses API, signed in with OpenAI's *Sign in with ChatGPT* | Personal only. Needs Plus or Pro; usage counts against the person's plan. |
+
+Shared connections can also take a base URL (a different region, or an OpenAI-compatible gateway); it must be
+`https://`. Personal connections always use the provider's own address.
+
+**Signing in with a ChatGPT plan.** OpenAI only lets this sign-in return to `http://127.0.0.1:1455` on the
+person's own computer, so: add a *ChatGPT plan* connection, click *Continue with ChatGPT*, approve Tether at
+OpenAI, then copy the address of the tab that fails to load (`http://127.0.0.1:1455/auth/callback?code=…`)
+and paste it back into Tether. Tether checks it belongs to that sign-in, stores the tokens encrypted and
+refreshes them on its own.
+
+**Claude.ai (Pro/Max) plans can't be used.** Anthropic doesn't allow third-party apps to sign in with Claude.ai
+accounts or route requests through those plans. Use an Anthropic API key (or Hatz) for Claude models.
+
+On first start after upgrading, an existing `HATZ_API_KEY` (or a key saved in the old Settings page) becomes a
+shared Hatz connection automatically.
 
 ## Develop locally
 
@@ -318,7 +354,7 @@ a model, the app switches that model to non-streaming responses.
 cd backend
 python -m venv .venv; .venv\Scripts\pip install -r requirements.txt
 # dev-only flags: plain http on localhost, no elevation needed for the test window
-$env:SECRET_KEY = "<48 random chars>"; $env:ADMIN_PASSWORD = "<12+ chars>"; $env:HATZ_API_KEY = "<key>"
+$env:SECRET_KEY = "<48 random chars>"; $env:ADMIN_PASSWORD = "<12+ chars>"
 $env:ALLOW_INSECURE_AGENT = "true"; $env:COOKIE_SECURE = "false"; $env:REQUIRE_ELEVATION = "false"
 .venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
 # frontend (another terminal)
@@ -326,10 +362,10 @@ cd frontend; npm install; npm run dev      # http://localhost:5173, proxies /api
 ```
 
 Mocks and tests:
-- Run without a Hatz key: start `uvicorn tests.mock_hatz:app --port 9000` and set
-  `HATZ_BASE_URL=http://127.0.0.1:9000/v1`, `HATZ_API_KEY=mock`.
+- Run without a real provider: start `uvicorn tests.mock_hatz:app --port 9000` and add a shared Hatz
+  connection with base URL `http://127.0.0.1:9000/v1` (allowed with `ALLOW_INSECURE_AGENT=true`) and any key.
 - OAuth MCP mock: `uvicorn tests.mock_oauth_mcp:app --port 9100`.
-- Tests: `python tests/test_core.py`, `test_users.py`, `test_sso.py` (mock Entra), `test_fetch.py`.
+- Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
 
 ## Layout
@@ -345,9 +381,10 @@ backend/app/
   mcp_oauth.py     MCP OAuth: discovery, dynamic registration, encrypted token store, callback
   sso.py           Microsoft Entra ID sign-in (OpenID Connect)
   workflows.py     saved playbooks (off unless WORKFLOWS_ENABLED=true)
-  hatz.py          Hatz client (Anthropic-compatible route + model list)
+  providers.py     model providers: connections, model lists, Anthropic / Chat Completions / Responses
+                   adapters, Sign in with ChatGPT
   security.py      passwords, hashed login sessions, TOTP, vault
-frontend/src/      React UI (chat, sessions, console, MCP, audit, dashboard, users, settings)
+frontend/src/      React UI (chat, sessions, console, dashboard, settings, admin panel)
 deploy/            installer (Debian/Ubuntu), Traefik dynamic configuration
 ```
 

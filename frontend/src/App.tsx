@@ -6,14 +6,12 @@ import Chat from "./pages/Chat";
 import Sessions from "./pages/Sessions";
 import Console from "./pages/Console";
 import Workflows from "./pages/Workflows";
-import McpPage from "./pages/Mcp";
-import Audit from "./pages/Audit";
+import Admin from "./pages/Admin";
 import Dashboard from "./pages/Dashboard";
 import SettingsPage from "./pages/Settings";
 import CommandPalette from "./components/CommandPalette";
 import MfaSetup from "./components/MfaSetup";
 import ChangePassword from "./components/ChangePassword";
-import Users from "./pages/Users";
 import { MeContext } from "./me";
 
 const NAV = [
@@ -21,10 +19,8 @@ const NAV = [
   ["/dashboard", "Dashboard", "M4 20V10m6 10V4m6 16v-7m4 7H2"],
   ["/sessions", "Sessions", "M3 5h18v6H3zM3 13h18v6H3zM7 8h.01M7 16h.01"],
   ["/workflows", "Workflows", "M5 4h6v6H5zM13 14h6v6h-6zM8 10v4a2 2 0 0 0 2 2h3"],
-  ["/mcp", "MCP", "M8 3v4M16 3v4M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"],
-  ["/audit", "Audit log", "M6 3h9l4 4v14H6zM9 12h7M9 16h7M9 8h3"],
-  ["/users", "Users", "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8"],
   ["/settings", "Settings", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 12h2m12 0h2M12 4v2m0 12v2"],
+  ["/admin", "Admin", "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4"],
 ] as const;
 
 export default function App() {
@@ -70,7 +66,7 @@ export default function App() {
         <div className="brand">
           <span className="logo">T</span> Tether
         </div>
-        {NAV.filter(([to]) => (to !== "/users" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, d]) => (
+        {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, d]) => (
           <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d={d} />
@@ -82,7 +78,11 @@ export default function App() {
           <div className="kbd-hint">
             <kbd>Ctrl</kbd> <kbd>K</kbd> command bar
           </div>
-          {!me.has_api_key && <div className="warn small">No Hatz API key set</div>}
+          {!me.has_provider && (
+            <NavLink to={me.provider_mode === "personal" ? "/settings" : isAdmin ? "/admin/providers" : "/settings"} className="warn small">
+              {me.provider_mode === "personal" ? "Add your model provider" : isAdmin ? "Add a model provider" : "No model provider yet"}
+            </NavLink>
+          )}
           <div className="muted small">{me.display_name || me.username} · {me.role}</div>
           <button
             className="btn ghost small"
@@ -106,10 +106,12 @@ export default function App() {
           <Route path="/hosts" element={<Navigate to="/sessions" replace />} />
           <Route path="/console/:id" element={<Console />} />
           {me.workflows_enabled && <Route path="/workflows" element={<Workflows />} />}
-          <Route path="/mcp" element={<McpPage />} />
-          <Route path="/audit" element={<Audit />} />
           <Route path="/settings" element={<SettingsPage />} />
-          {isAdmin && <Route path="/users" element={<Users />} />}
+          {isAdmin && <Route path="/admin" element={<Navigate to="/admin/users" replace />} />}
+          {isAdmin && <Route path="/admin/:tab" element={<Admin />} />}
+          {isAdmin && <Route path="/users" element={<Navigate to="/admin/users" replace />} />}
+          {isAdmin && <Route path="/audit" element={<Navigate to="/admin/audit" replace />} />}
+          <Route path="/mcp" element={<Navigate to={isAdmin ? "/admin/mcp" : "/settings"} replace />} />
           <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>
       </main>

@@ -65,6 +65,7 @@ class _Grant:
     created_by: str
     expires_at: float
     label: str = ""
+    owner_id: int | None = None
 
 
 class Enrollment:
@@ -80,11 +81,11 @@ class Enrollment:
             for k in [k for k, g in d.items() if g.expires_at < now]:
                 d.pop(k, None)
 
-    def new_code(self, created_by: str, label: str = "") -> tuple[str, float]:
+    def new_code(self, created_by: str, label: str = "", owner_id: int | None = None) -> tuple[str, float]:
         self._gc()
         code = secrets.token_urlsafe(16)  # 128 bits
         exp = time.time() + settings.join_code_minutes * 60
-        self.codes[_hash(code)] = _Grant(created_by, exp, label)
+        self.codes[_hash(code)] = _Grant(created_by, exp, label, owner_id)
         return code, exp
 
     def redeem_code(self, code: str) -> str | None:
@@ -94,7 +95,7 @@ class Enrollment:
         if not g:
             return None
         token = secrets.token_urlsafe(32)  # 256 bits
-        self.tokens[_hash(token)] = _Grant(g.created_by, time.time() + 120, g.label)  # must connect within 2 min
+        self.tokens[_hash(token)] = _Grant(g.created_by, time.time() + 120, g.label, g.owner_id)  # must connect within 2 min
         return token
 
     def redeem_token(self, token: str) -> _Grant | None:
@@ -228,7 +229,7 @@ class RemoteManager:
 
     def status(self) -> list[dict]:
         now = time.time()
-        return [{"host_id": hid, "name": s.host["name"], "info": s.info, "connected_at": s.connected_at,
+        return [{"host_id": hid, "name": s.host["name"], "owner_id": s.host.get("owner_id"), "info": s.info, "connected_at": s.connected_at,
                  "last_used": s.last_used, "busy": s.lock.locked(), "started_by": s.started_by, "peer": s.peer,
                  "idle_closes_at": s.last_used + settings.remote_idle_minutes * 60,
                  "max_closes_at": s.connected_at + settings.session_max_hours * 3600, "now": now}
@@ -254,19 +255,21 @@ class RemoteManager:
 remote = RemoteManager()
 
 
-def upsert_host(info: dict) -> dict:
-    """Known servers are remembered (name, OS, notes) but never hold credentials."""
+def upsert_host(info: dict, owner_id: int | None) -> dict:
+    """A server as one person sees it. Each person gets their own record (and session) for a computer,
+    so two engineers connecting the same server never replace or use each other's session."""
     name = str(info.get("ComputerName") or "unknown")[:100]
     domain = str(info.get("Domain") or "")
     fqdn = f"{name}.{domain}".lower() if domain and domain.upper() != "WORKGROUP" and "." in domain else name.lower()
-    row = db.one("SELECT * FROM hosts WHERE lower(address)=?", (fqdn,))
+    find = "SELECT * FROM hosts WHERE lower(address)=? AND owner_id IS ?"
+    row = db.one(find, (fqdn, owner_id))
     if row:
         db.ex("UPDATE hosts SET last_info=?, last_seen=? WHERE id=?", (json.dumps(info), db.now(), row["id"]))
     else:
         base, n = name, 2
-        while db.one("SELECT id FROM hosts WHERE lower(name)=lower(?)", (name,)):
+        while db.one("SELECT id FROM hosts WHERE lower(name)=lower(?) AND owner_id IS ?", (name, owner_id)):
             name = f"{base}-{n}"
             n += 1
-        db.ex("INSERT INTO hosts(name,address,transport,last_info,last_seen,created_at) VALUES(?,?,?,?,?,?)",
-              (name, fqdn, "agent", json.dumps(info), db.now(), db.now()))
-    return db.one("SELECT * FROM hosts WHERE lower(address)=?", (fqdn,))
+        db.ex("INSERT INTO hosts(name,address,transport,last_info,last_seen,created_at,owner_id) VALUES(?,?,?,?,?,?,?)",
+              (name, fqdn, "agent", json.dumps(info), db.now(), db.now(), owner_id))
+    return db.one(find, (fqdn, owner_id))

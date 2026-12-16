@@ -183,3 +183,18 @@ fieldset.plain:disabled { opacity: .75; }
 .btn.sso { display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
 .center-text { text-align: center; }
 
+
+/* Admin panel */
+.admin { display: flex; flex-direction: column; min-height: 100%; }
+.tabs { display: flex; gap: 2px; padding: 12px 24px 0; border-bottom: 1px solid var(--line); overflow-x: auto; flex-shrink: 0; }
+.tab { padding: 8px 12px; color: var(--muted); text-decoration: none; font-size: 13.5px; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--text); border-bottom-color: var(--accent, #3b82f6); }
+.menu-conn { font-size: 12.5px; font-weight: 600; padding: 10px 8px 2px; border-top: 1px solid var(--line); }
+.menu-scroll > div:first-child > .menu-conn { border-top: 0; }
+label.radio { display: flex; gap: 10px; align-items: flex-start; flex-direction: row; cursor: pointer; padding: 6px 0; }
+label.radio input { width: auto; flex: none; margin-top: 3px; }
+label.radio > span { color: var(--text); font-size: 13.5px; line-height: 1.45; }
+ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 1.6; }
+.table td.num, .table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.nav-foot a.warn { text-decoration: none; }

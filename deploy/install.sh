@@ -59,7 +59,7 @@ if [ ! -f .env ]; then
   setval ADMIN_ALLOWED_CIDRS "${CIDRS:-$LAN_DEFAULT}"
 
   HKEY=""
-  [ ! -t 0 ] || { read -rsp "Hatz API key (input hidden; leave blank to set it later in Settings): " HKEY; echo; }
+  [ ! -t 0 ] || { read -rsp "Hatz API key (optional, input hidden; blank = set up a model provider later under Admin > Model providers): " HKEY; echo; }
   [ -n "$HKEY" ] && setval HATZ_API_KEY "$HKEY"
   unset HKEY
 fi
@@ -108,7 +108,7 @@ case " $(getval ADMIN_ALLOWED_CIDRS) " in
   *" 0.0.0.0/0 "*|"  ") warn "The web UI is open to the internet: keep REQUIRE_MFA=true (or use Entra ID sign-in)." ;;
 esac
 [ "$(getval REQUIRE_MFA)" = true ] || warn "REQUIRE_MFA is not true: accounts can sign in with a password alone."
-[ -n "$(getval HATZ_API_KEY)" ] || warn "No HATZ_API_KEY yet. Add it under Settings after signing in."
+[ -n "$(getval HATZ_API_KEY)" ] || echo "No Hatz key given: add a model provider under Admin > Model providers after signing in."
 RESOLVED="$(getent ahostsv4 "$DOMAIN" | awk '{print $1; exit}' || true)"
 if [ -z "$RESOLVED" ]; then warn "$DOMAIN does not resolve yet: point it at your reverse proxy."
 else say "$DOMAIN resolves to $RESOLVED"; fi

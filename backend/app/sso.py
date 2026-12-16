@@ -1,6 +1,8 @@
 """Microsoft Entra ID single sign-on (OpenID Connect, authorization code flow with PKCE).
 
-- Single tenant only: the token's issuer and `tid` must match ENTRA_TENANT_ID.
+- Configured by an admin under Admin > Sign-in (stored in the database, secret encrypted). Older installs'
+  ENTRA_* environment variables are used until an admin saves the settings in the app.
+- Single tenant only: the token's issuer and `tid` must match the configured tenant ID.
 - The ID token comes straight from Entra's token endpoint over TLS and is still fully verified:
   RS256 signature against Entra's published keys, audience, issuer, expiry and the nonce.
 - `state` is single use, expires in 10 minutes and is bound to the browser that started the
@@ -22,7 +24,7 @@ import httpx
 import jwt
 
 from . import db
-from .security import hash_password
+from .security import decrypt, encrypt, hash_password
 from .settings import settings
 
 APP_ROLES = {"tether.admin": "admin", "tether.operator": "operator", "tether.viewer": "viewer"}
@@ -35,8 +37,56 @@ class SsoError(Exception):
     """Sign-in refused. The message is safe to show the user."""
 
 
+_GUID = __import__("re").compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def config() -> dict:
+    """Effective Entra settings: the admin's in-app settings, else the legacy environment variables."""
+    s = db.get_setting("entra")
+    if s is not None:
+        return {"enabled": bool(s.get("enabled")), "tenant_id": s.get("tenant_id") or "",
+                "client_id": s.get("client_id") or "", "client_secret": decrypt(s.get("client_secret_enc")) or "",
+                "password_login": s.get("password_login") or "all", "authority": settings.entra_authority,
+                "source": "app"}
+    on = bool(settings.entra_tenant_id and settings.entra_client_id and settings.entra_client_secret)
+    return {"enabled": on, "tenant_id": settings.entra_tenant_id, "client_id": settings.entra_client_id,
+            "client_secret": settings.entra_client_secret, "password_login": settings.password_login,
+            "authority": settings.entra_authority, "source": "env" if on else "none"}
+
+
+def save_config(body: dict) -> None:
+    """Validate and store the admin's settings. A blank secret keeps the stored one."""
+    cur = config()
+    tenant = (body.get("tenant_id") or "").strip()
+    client = (body.get("client_id") or "").strip()
+    secret = (body.get("client_secret") or "").strip() or cur["client_secret"]
+    pw = (body.get("password_login") or "all").strip().lower()
+    on = bool(body.get("enabled"))
+    if pw not in ("all", "admins"):
+        raise SsoError("Password sign-in must be 'all' or 'admins'.")
+    if tenant and not _GUID.match(tenant):
+        raise SsoError("The tenant ID is your directory's GUID (Entra > Overview), not a domain or 'common'.")
+    if client and not _GUID.match(client):
+        raise SsoError("The client ID is the app registration's Application (client) ID, a GUID.")
+    if on and not (tenant and client and secret):
+        raise SsoError("Fill in the tenant ID, client ID and client secret before turning sign-in on.")
+    db.set_setting("entra", {"enabled": on, "tenant_id": tenant, "client_id": client,
+                             "client_secret_enc": encrypt(secret) if secret else None, "password_login": pw})
+    reset_cache()
+
+
+def reset_cache() -> None:
+    global _meta, _meta_at, _jwks, _jwks_at
+    _meta, _meta_at, _jwks, _jwks_at = {}, 0.0, None, 0.0
+
+
 def enabled() -> bool:
-    return bool(settings.entra_tenant_id and settings.entra_client_id and settings.entra_client_secret)
+    c = config()
+    return bool(c["enabled"] and c["tenant_id"] and c["client_id"] and c["client_secret"])
+
+
+def password_login() -> str:
+    return config()["password_login"] if enabled() else "all"
 
 
 # ---- provider metadata (cached) -------------------------------------------------------
@@ -49,7 +99,8 @@ _jwks_at = 0.0
 async def _metadata() -> dict:
     global _meta, _meta_at
     if not _meta or time.time() - _meta_at > 3600:
-        url = f"{settings.entra_authority}/{settings.entra_tenant_id}/v2.0/.well-known/openid-configuration"
+        c = config()
+        url = f"{c['authority']}/{c['tenant_id']}/v2.0/.well-known/openid-configuration"
         async with httpx.AsyncClient(timeout=10) as c:
             r = await c.get(url)
             r.raise_for_status()
@@ -90,7 +141,7 @@ async def start(public_url: str) -> tuple[str, str]:
     _pending[state] = {"binding": hashlib.sha256(binding.encode()).hexdigest(), "nonce": nonce,
                        "verifier": verifier, "exp": now + 600}
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    q = {"client_id": settings.entra_client_id, "response_type": "code", "response_mode": "query",
+    q = {"client_id": config()["client_id"], "response_type": "code", "response_mode": "query",
          "redirect_uri": redirect_uri(public_url), "scope": "openid profile email", "state": state,
          "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256"}
     return (await _metadata())["authorization_endpoint"] + "?" + urlencode(q), binding
@@ -107,7 +158,7 @@ async def finish(public_url: str, code: str, state: str, binding: str | None) ->
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.post(meta["token_endpoint"], data={
             "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri(public_url),
-            "client_id": settings.entra_client_id, "client_secret": settings.entra_client_secret,
+            "client_id": config()["client_id"], "client_secret": config()["client_secret"],
             "code_verifier": flow["verifier"], "scope": "openid profile email"})
     if r.status_code != 200:
         err = r.json().get("error_description", "") if r.headers.get("content-type", "").startswith("application/json") else ""
@@ -122,8 +173,9 @@ async def _verify_id_token(token: str, nonce: str, meta: dict) -> dict:
         if header.get("alg") != "RS256":
             raise SsoError("Unexpected token algorithm.")
         key = await _signing_key(header.get("kid", ""))
-        issuer = meta["issuer"].replace("{tenantid}", settings.entra_tenant_id)
-        claims = jwt.decode(token, key=key.key, algorithms=["RS256"], audience=settings.entra_client_id,
+        cfg = config()
+        issuer = meta["issuer"].replace("{tenantid}", cfg["tenant_id"])
+        claims = jwt.decode(token, key=key.key, algorithms=["RS256"], audience=cfg["client_id"],
                             issuer=issuer, leeway=60, options={"require": ["exp", "iat", "iss", "aud", "sub"]})
     except SsoError:
         raise
@@ -131,7 +183,7 @@ async def _verify_id_token(token: str, nonce: str, meta: dict) -> dict:
         raise SsoError(f"The sign-in token is not valid ({type(e).__name__}).")
     if claims.get("nonce") != nonce:
         raise SsoError("The sign-in token doesn't belong to this sign-in.")
-    if claims.get("tid", "").lower() != settings.entra_tenant_id.lower():
+    if claims.get("tid", "").lower() != config()["tenant_id"].lower():
         raise SsoError("Accounts from other organisations can't sign in here.")
     if not claims.get("oid"):
         raise SsoError("The sign-in token has no user id.")

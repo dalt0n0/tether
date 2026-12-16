@@ -16,19 +16,13 @@ from urllib.parse import urlparse
 
 import httpx
 
-from . import db
-from .hatz import hatz
+from . import db, providers
 from .mcp_manager import mcp, tool_name as mcp_tool_name
 from .remote import remote
 from .safety import DEFAULT_ALWAYS_CONFIRM, always_confirm_match, classify_powershell
 from .settings import settings
 
 MODES = ("approve", "auto", "readonly")
-_NO_STREAM: set[str] = set()  # models whose streaming failed once on this server
-
-
-class _SkipStream(Exception):
-    pass
 MAX_TOOL_RESULT = 40_000
 
 DEFAULTS = {
@@ -172,11 +166,13 @@ async def _fetch(url: str, allow_internal: bool) -> tuple[int, str, str]:
         raise PermissionError("Too many redirects.")
 
 
-def _host_by_name(name: str | None, default_id: int | None) -> dict | None:
+def _host_by_name(name: str | None, default_id: int | None, owner_id: int | None) -> dict | None:
+    """Only the conversation owner's own servers: nobody can drive another person's session."""
     if name:
-        return db.one("SELECT * FROM hosts WHERE lower(name)=lower(?) OR lower(address)=lower(?)", (name, name))
+        return db.one("SELECT * FROM hosts WHERE (lower(name)=lower(?) OR lower(address)=lower(?)) AND owner_id IS ?",
+                      (name, name, owner_id))
     if default_id:
-        return db.one("SELECT * FROM hosts WHERE id=?", (default_id,))
+        return db.one("SELECT * FROM hosts WHERE id=? AND owner_id IS ?", (default_id, owner_id))
     return None
 
 
@@ -292,11 +288,11 @@ class ConversationRunner:
                 self.emit({"type": "title", "title": text.strip().splitlines()[0][:70]})
             for _step in range(int(cfg("max_steps"))):
                 conv = self.conv()
-                msg = await self._call_model(conv)
-                content = [b.model_dump(mode="json", exclude_none=True) for b in msg.content]
-                self._append("assistant", content, meta={"model": conv["model"], "stop_reason": msg.stop_reason})
+                reply = await self._call_model(conv)
+                content = reply.content
+                self._append("assistant", content, meta={"model": conv["model"], "stop_reason": reply.stop_reason})
                 self.emit({"type": "assistant_message", "content": content})
-                calls = [ToolCall(b.id, b.name, b.input or {}) for b in msg.content if b.type == "tool_use"]
+                calls = [ToolCall(b["id"], b["name"], b.get("input") or {}) for b in content if b.get("type") == "tool_use"]
                 if not calls:
                     break
                 results, meta = [], {}
@@ -320,8 +316,8 @@ class ConversationRunner:
             self.emit({"type": "turn_end"})
 
     def _system_prompt(self, conv: dict) -> str:
-        host = _host_by_name(None, conv["host_id"])
-        hosts = db.q("SELECT id, name, tags FROM hosts ORDER BY name")
+        host = _host_by_name(None, conv["host_id"], conv["owner_id"])
+        hosts = db.q("SELECT id, name, tags FROM hosts WHERE owner_id IS ? ORDER BY name", (conv["owner_id"],))
         lines = [
             "You are Tether, an operations agent that helps an MSP engineer troubleshoot and manage servers.",
             f"Current date/time (UTC): {datetime.utcnow():%Y-%m-%d %H:%M}.",
@@ -361,15 +357,15 @@ class ConversationRunner:
             lines.append(extra)
         return "\n".join(lines)
 
-    def _tool_specs(self, conv: dict) -> list[dict]:
+    def _tool_specs(self, conv: dict, conn: dict) -> list[dict]:
         specs = list(BUILTIN_TOOLS)
-        for st, t in mcp.all_tools():
+        for st, t in mcp.all_tools(conv["owner_id"]):
             specs.append({"name": mcp_tool_name(st.name, t.name),
                           "description": f"[MCP:{st.name}] {(t.description or '')[:1000]}",
                           "input_schema": t.input_schema or {"type": "object", "properties": {}}})
         # Offered only in chats where the engineer switched it on: when the tool is present, Hatz models
         # search on nearly every reply whatever the system prompt says.
-        if cfg("enable_web_search") and conv.get("web_search"):
+        if cfg("enable_web_search") and conv.get("web_search") and providers.KINDS[conn["kind"]].get("web_search"):
             specs.append({"type": "web_search_20250305", "name": "web_search",
                           "max_uses": max(1, min(10, int(cfg("web_search_max_uses") or 2)))})
         return specs
@@ -403,9 +399,9 @@ class ConversationRunner:
             out.append({**m, "content": blocks})
         return out
 
-    def _context_messages(self, conv: dict) -> list[dict]:
+    def _context_messages(self, conv: dict, conn: dict) -> list[dict]:
         msgs = self._flatten_server_tools(self._load())
-        budget = hatz.context_window(conv["model"]) * 3  # ~chars
+        budget = providers.context_window(conn, conv["model"]) * 3  # ~chars
         total = sum(len(json.dumps(m)) for m in msgs)
         if total <= budget:
             return msgs
@@ -423,46 +419,27 @@ class ConversationRunner:
             out.append(m)
         return out
 
-    async def _call_model(self, conv: dict):
-        kwargs = dict(model=conv["model"], max_tokens=settings.max_tokens, system=self._system_prompt(conv),
-                      messages=self._context_messages(conv), tools=self._tool_specs(conv))
-        self.emit({"type": "model_start", "model": conv["model"]})
-        streamed = False
-        try:
-            if conv["model"] in _NO_STREAM:
-                raise _SkipStream()
-            async with hatz.anthropic.messages.stream(**kwargs) as stream:
-                async for ev in stream:
-                    if ev.type == "text":
-                        streamed = True
-                        self.emit({"type": "text_delta", "text": ev.text})
-                    elif ev.type == "content_block_start" and getattr(ev.content_block, "type", "") == "tool_use":
-                        self.emit({"type": "tool_pending", "name": ev.content_block.name})
-                msg = await stream.get_final_message()
-        except Exception as e:
-            if streamed:
-                raise
-            # Some upstream models only work without streaming. Retry once without it, and remember that
-            # only if the retry works (otherwise the request itself is the problem, not streaming).
-            msg = await hatz.anthropic.messages.create(**kwargs)
-            if not isinstance(e, _SkipStream):
-                _NO_STREAM.add(conv["model"])
-                self.emit({"type": "notice", "text": f"Streaming failed for {conv['model']} ({type(e).__name__}); "
-                                                     "using non-streaming responses for this model."})
-            for b in msg.content:
-                if b.type == "text":
-                    self.emit({"type": "text_delta", "text": b.text})
-        u = msg.usage
-        db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens) VALUES(?,?,?,?,?)",
-              (db.now(), self.conv_id, conv["model"], getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0))
-        self.emit({"type": "usage", "input_tokens": getattr(u, "input_tokens", 0), "output_tokens": getattr(u, "output_tokens", 0)})
-        return msg
+    async def _call_model(self, conv: dict) -> providers.Reply:
+        conn = providers.resolve(conv.get("connection_id"), conv["owner_id"])
+        self.emit({"type": "model_start", "model": conv["model"], "provider": providers.KINDS[conn["kind"]]["label"]})
+        hooks = providers.Hooks(
+            text=lambda s: self.emit({"type": "text_delta", "text": s}),
+            tool_pending=lambda n: self.emit({"type": "tool_pending", "name": n}),
+            notice=lambda s: self.emit({"type": "notice", "text": s}))
+        reply = await providers.complete(conn, conv["model"], self._system_prompt(conv),
+                                         self._context_messages(conv, conn), self._tool_specs(conv, conn),
+                                         settings.max_tokens, hooks)
+        db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens,user_id,provider) "
+              "VALUES(?,?,?,?,?,?,?)", (db.now(), self.conv_id, conv["model"], reply.input_tokens,
+                                        reply.output_tokens, conv["owner_id"], conn["kind"]))
+        self.emit({"type": "usage", "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens})
+        return reply
 
     # ---- tools
     def _prepare(self, conv: dict, call: ToolCall) -> Prepared:
         a = call.input
         if call.name == "remote_powershell":
-            host = _host_by_name(a.get("host"), conv["host_id"])
+            host = _host_by_name(a.get("host"), conv["host_id"], conv["owner_id"])
             cmd = str(a.get("command", ""))
             hname = host["name"] if host else (a.get("host") or "?")
             risk, reason = classify_powershell(cmd)
@@ -476,7 +453,7 @@ class ConversationRunner:
             if _is_private_url(url):
                 return Prepared("write", "URL points inside your network", url, f"GET {url}", "fetch:private")
             return Prepared("read", "public URL", url, f"GET {url}")
-        for st, t in mcp.all_tools():
+        for st, t in mcp.all_tools(conv["owner_id"]):
             if mcp_tool_name(st.name, t.name) == call.name:
                 ro = bool(t.annotations and t.annotations.read_only_hint)
                 return Prepared("read" if ro else "write", "MCP tool marked read-only" if ro else "MCP tool",
@@ -565,7 +542,7 @@ class ConversationRunner:
     async def _execute(self, conv: dict, call: ToolCall) -> tuple[str, bool, dict]:
         a = call.input
         if call.name == "remote_powershell":
-            host = _host_by_name(a.get("host"), conv["host_id"])
+            host = _host_by_name(a.get("host"), conv["host_id"], conv["owner_id"])
             if not host:
                 return "No such host. Call list_hosts, or ask the user to attach one.", True, {}
             timeout = int(a.get("timeout_seconds") or cfg("command_timeout"))
@@ -574,7 +551,8 @@ class ConversationRunner:
             return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count}
         if call.name == "list_hosts":
             rows = [{k: v for k, v in r.items() if k != "id"}
-                    for r in db.q("SELECT id,name,address,tags,notes,last_info,last_seen FROM hosts ORDER BY name")
+                    for r in db.q("SELECT id,name,address,tags,notes,last_info,last_seen FROM hosts WHERE owner_id IS ? "
+                                  "ORDER BY name", (conv["owner_id"],))
                     if r["id"] in remote.sessions]
             if a.get("tag"):
                 rows = [r for r in rows if a["tag"].lower() in (r["tags"] or "").lower()]
@@ -589,7 +567,7 @@ class ConversationRunner:
                 return str(e), True, {}
             text = _strip_html(body) if "html" in ct else body
             return f"HTTP {status}\n{text[:30000]}", status >= 400, {}
-        for st, t in mcp.all_tools():
+        for st, t in mcp.all_tools(conv["owner_id"]):
             if mcp_tool_name(st.name, t.name) == call.name:
                 out, err = await mcp.call(st, t.name, a)
                 return out, err, {}

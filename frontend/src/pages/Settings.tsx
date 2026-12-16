@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import ModelSelect from "../components/ModelSelect";
 import MfaSetup from "../components/MfaSetup";
+import { Connections } from "../components/Providers";
 import { useMe } from "../me";
+import McpPage from "./Mcp";
 
 function TwoFactor() {
   const [me, setMe] = useState<any>(null);
@@ -28,75 +29,17 @@ function TwoFactor() {
           }}>Turn off</button>
         </div>
       )}
-      {me.mfa_enabled && me.require_mfa && <div className="muted small">Required on this server (REQUIRE_MFA).</div>}
+      {me.mfa_enabled && me.require_mfa && <div className="muted small">Required on this server.</div>}
     </div>
   );
 }
 
-export default function SettingsPage() {
-  const { can, me } = useMe();
-  const isAdmin = can("admin");
-  const [s, setS] = useState<any>(null);
-  const [key, setKey] = useState("");
-  const [patterns, setPatterns] = useState("");
-  const [msg, setMsg] = useState("");
+function Account() {
+  const { me } = useMe();
   const [pw, setPw] = useState({ current: "", new: "" });
-  useEffect(() => {
-    api("/api/settings").then((r) => {
-      setS(r);
-      setPatterns((r.always_confirm || []).join("\n"));
-    });
-  }, []);
-  if (!s) return <div className="page muted">Loading…</div>;
-
-  const save = async () => {
-    const body: any = {
-      default_model: s.default_model, auto_approve_readonly: s.auto_approve_readonly, enable_web_search: s.enable_web_search,
-      max_steps: Number(s.max_steps), command_timeout: Number(s.command_timeout), system_prompt_extra: s.system_prompt_extra,
-      always_confirm: patterns.split("\n").map((p) => p.trim()).filter(Boolean),
-    };
-    if (key) body.hatz_api_key = key;
-    const r = await api("/api/settings", { method: "PUT", body });
-    setS(r);
-    setKey("");
-    setMsg("Saved.");
-    setTimeout(() => setMsg(""), 2500);
-  };
-
+  if (me?.sso) return <div className="card muted small">You signed in with Microsoft Entra ID. Your password and two-factor are managed there.</div>;
   return (
-    <div className="page narrow">
-      <div className="page-head"><h1>Settings</h1></div>
-      {!isAdmin && <div className="card muted small">Server settings can only be changed by an admin. Your own sign-in settings are below.</div>}
-      <fieldset className="plain" disabled={!isAdmin}>
-      <div className="card">
-        <h3>Hatz AI</h3>
-        <label>API key {s.has_api_key ? <span className="pill green">set ({s.api_key_source})</span> : <span className="pill red">missing</span>}
-          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Paste a key to override HATZ_API_KEY (stored encrypted in the database)" />
-        </label>
-        <label>Default model<ModelSelect value={s.default_model || "sonnet"} onChange={(m) => setS({ ...s, default_model: m })} /></label>
-        <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow the Hatz web search tool (off in each chat until turned on there)</label>
-      </div>
-      <div className="card">
-        <h3>Safety</h3>
-        <label className="check"><input type="checkbox" checked={!!s.auto_approve_readonly} onChange={(e) => setS({ ...s, auto_approve_readonly: e.target.checked })} /> In Approve mode, run commands classified as read-only without asking</label>
-        <label>Always ask for approval when a command matches one of these patterns (regex, one per line), in every mode
-          <textarea rows={10} className="mono" value={patterns} onChange={(e) => setPatterns(e.target.value)} />
-        </label>
-        <div className="grid2">
-          <label>Max agent steps per message<input type="number" value={s.max_steps} onChange={(e) => setS({ ...s, max_steps: e.target.value })} /></label>
-          <label>Default command timeout (seconds)<input type="number" value={s.command_timeout} onChange={(e) => setS({ ...s, command_timeout: e.target.value })} /></label>
-        </div>
-      </div>
-      <div className="card">
-        <h3>Agent instructions</h3>
-        <label>Added to the system prompt for every conversation (your environment, conventions, change policy)
-          <textarea rows={6} value={s.system_prompt_extra || ""} onChange={(e) => setS({ ...s, system_prompt_extra: e.target.value })}
-            placeholder="We are an MSP. Never reboot servers between 07:00 and 19:00 local time. Ticket numbers look like T-12345…" />
-        </label>
-      </div>
-      {isAdmin && <div className="row gap"><button className="btn primary" onClick={save}>Save settings</button><span className="ok">{msg}</span></div>}
-      </fieldset>
-      {me?.sso ? <div className="card muted small">You signed in with Microsoft Entra ID. Your password and two-factor are managed there.</div> : <>
+    <>
       <TwoFactor />
       <div className="card">
         <h3>Change password</h3>
@@ -109,7 +52,39 @@ export default function SettingsPage() {
           catch (e: any) { alert(e.message); }
         }}>Change password</button>
       </div>
-      </>}
+    </>
+  );
+}
+
+function MyProvider() {
+  const { me } = useMe();
+  if (me?.provider_mode !== "personal") {
+    return <div className="card muted small">This server uses shared model connections set up by an admin, so there's nothing to add here.</div>;
+  }
+  const allowed: string[] = me.provider_allowed || [];
+  return (
+    <>
+      <div className="muted small">Your chats use your own connection. Keys are stored encrypted and used only for your chats.</div>
+      <Connections scope="personal" kinds={allowed} />
+    </>
+  );
+}
+
+export default function SettingsPage() {
+  const [tab, setTab] = useState<"account" | "provider" | "mcp">("account");
+  return (
+    <div className="page narrow">
+      <div className="page-head"><h1>Settings</h1>
+        <span className="grow" />
+        <div className="seg">
+          <button className={tab === "account" ? "on" : ""} onClick={() => setTab("account")}>Account</button>
+          <button className={tab === "provider" ? "on" : ""} onClick={() => setTab("provider")}>Model provider</button>
+          <button className={tab === "mcp" ? "on" : ""} onClick={() => setTab("mcp")}>My MCP servers</button>
+        </div>
+      </div>
+      {tab === "account" && <Account />}
+      {tab === "provider" && <MyProvider />}
+      {tab === "mcp" && <McpPage scope="personal" embedded />}
     </div>
   );
 }

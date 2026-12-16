@@ -46,15 +46,22 @@ def main():
             assert a.put("/api/settings", json={"max_steps": 5}).status_code == 403
             assert a.get("/api/users").status_code == 403
             assert a.post("/api/mcp", json={"name": "x", "transport": "stdio", "command": "x"}).status_code == 403
+            # personal MCP servers: remote https only, never a program inside Tether
+            assert a.post("/api/mcp?scope=personal", json={"name": "x", "transport": "stdio", "command": "x"}).status_code == 400
+            assert a.get("/api/audit").status_code == 403  # the audit log is in the admin panel
 
         with TestClient(app) as v:
             login(v, "vic", vic_pw)
             v.post("/api/password", json={"current": vic_pw, "new": "viewer-real-pass-1"})
-            assert v.get("/api/conversations").status_code == 200   # can look
-            assert v.get("/api/audit").status_code == 200
+            assert v.get("/api/conversations").json() == []   # sees only their own chats
+            assert v.get(f"/api/conversations/{c['id']}").status_code == 404  # not alice's
+            assert v.get("/api/audit").status_code == 403
             assert v.post("/api/conversations", json={}).status_code == 403  # can't run things
             assert v.post("/api/join-codes", json={}).status_code == 403
             assert v.delete(f"/api/conversations/{c['id']}").status_code == 403
+        assert admin.get(f"/api/conversations/{c['id']}").status_code == 200  # admins can read any chat
+        assert any(x["id"] == c["id"] for x in admin.get("/api/conversations?all=true").json())
+        assert not any(x["id"] == c["id"] for x in admin.get("/api/conversations").json())
 
         # Last-admin protection and self-protection
         me_id = admin.get("/api/users").json()[0]["id"]

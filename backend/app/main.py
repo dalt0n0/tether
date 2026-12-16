@@ -16,9 +16,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, mcp_oauth, sso, workflows
-from .agent import DEFAULTS, MODES, cfg, runners
-from .hatz import hatz
+from . import db, mcp_oauth, providers, sso, workflows
+from .agent import DEFAULTS, MODES, _is_private_url, cfg, runners
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
@@ -32,6 +31,7 @@ async def lifespan(app: FastAPI):
     settings.validate()
     db.conn()
     ensure_admin()
+    providers.migrate_env_key()
     workflows.seed()
     await mcp.start_all()
     reaper = asyncio.create_task(remote.reap())
@@ -161,7 +161,7 @@ def login(body: LoginIn, request: Request, response: Response):
     if u["disabled"]:
         _audit_login(name, ip, "account disabled", False)
         raise HTTPException(403, "This account is disabled. Ask an admin.")
-    if sso.enabled() and settings.password_login == "admins" and u["role"] != "admin":
+    if sso.password_login() == "admins" and u["role"] != "admin":
         _audit_login(name, ip, "password sign-in not allowed", False)
         raise HTTPException(403, "Sign in with Microsoft.")
     secret = decrypt(u.get("totp_secret_enc"))
@@ -184,7 +184,7 @@ def login(body: LoginIn, request: Request, response: Response):
 # ---- Microsoft Entra ID single sign-on
 @app.get("/api/auth/config")
 def auth_config():
-    return {"entra": sso.enabled(), "password_login": settings.password_login if sso.enabled() else "all"}
+    return {"entra": sso.enabled(), "password_login": sso.password_login()}
 
 
 def _sso_page(target: str) -> HTMLResponse:
@@ -301,7 +301,9 @@ def me(request: Request, user=User):
             "sso": user["method"] == "entra",
             "role": user["role"], "must_change_password": bool(user["must_change_password"]),
             "workflows_enabled": settings.workflows_enabled,
-            "has_api_key": bool(hatz.api_key), "base_url": settings.hatz_base_url,
+            "provider_mode": providers.policy()["mode"], "provider_allowed": providers.policy()["allowed"],
+            "has_provider": bool(providers.usable_connections(user["id"])),
+            "enable_web_search": bool(cfg("enable_web_search")),
             "mfa_enabled": bool(u and u["totp_secret_enc"]), "require_mfa": settings.require_mfa,
             "public_url": mcp_oauth.public_url(), "public_url_from_env": bool(settings.public_url)}
 
@@ -450,10 +452,16 @@ def delete_user(uid: int, user=Admin):
 # ---------------------------------------------------------------------- models ----
 @app.get("/api/models")
 async def models(refresh: bool = False, user=User):
-    try:
-        return {"models": await hatz.list_models(refresh), "default": cfg("default_model")}
-    except Exception as e:
-        raise HTTPException(502, f"Could not load models from Hatz: {e}")
+    """Models from every connection this person may use, grouped by connection."""
+    out = []
+    for c in providers.usable_connections(user["id"]):
+        entry = {**providers.conn_out(c), "models": [], "error": ""}
+        try:
+            entry["models"] = await providers.list_models(c, refresh)
+        except Exception as e:
+            entry["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        out.append(entry)
+    return {"connections": out, "default": cfg("default_model"), "mode": providers.policy()["mode"]}
 
 
 # -------------------------------------------------------------------- settings ----
@@ -461,19 +469,194 @@ SETTING_KEYS = list(DEFAULTS)
 
 
 @app.get("/api/settings")
-def get_settings(user=User):
-    return {**{k: cfg(k) for k in SETTING_KEYS}, "has_api_key": bool(hatz.api_key),
-            "api_key_source": "settings" if db.get_setting("hatz_api_key_override") else ("env" if settings.hatz_api_key else None)}
+def get_settings(user=Admin):
+    return {k: cfg(k) for k in SETTING_KEYS}
 
 
 @app.put("/api/settings")
 def put_settings(body: dict[str, Any], user=Admin):
-    for k, v in body.items():
-        if k in SETTING_KEYS:
-            db.set_setting(k, v)
-        elif k == "hatz_api_key":
-            db.set_setting("hatz_api_key_override", encrypt(v.strip()) if v else None)
+    changed = [k for k in body if k in SETTING_KEYS]
+    for k in changed:
+        db.set_setting(k, body[k])
+    if changed:
+        _audit_admin(user, "changed settings: " + ", ".join(changed))
     return get_settings(user)
+
+
+def _audit_admin(actor: dict, action: str) -> None:
+    db.ex("INSERT INTO audit(ts,username,host,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?,?)",
+          (db.now(), actor["username"], None, "admin", action, "changed", 1, 0))
+
+
+# ------------------------------------------------------------- model providers ----
+class ProviderPolicyIn(BaseModel):
+    mode: str
+    allowed: list[str]
+
+
+@app.get("/api/admin/providers")
+def provider_policy(user=Admin):
+    return {**providers.policy(),
+            "kinds": [{"kind": k, "label": v["label"], "personal_only": bool(v.get("personal_only")),
+                       "web_search": bool(v.get("web_search"))} for k, v in providers.KINDS.items()]}
+
+
+@app.put("/api/admin/providers")
+def set_provider_policy(body: ProviderPolicyIn, user=Admin):
+    if body.mode not in ("shared", "personal"):
+        raise HTTPException(400, "mode must be shared or personal")
+    allowed = [k for k in body.allowed if k in providers.KINDS]
+    if body.mode == "personal" and not allowed:
+        raise HTTPException(400, "Allow at least one provider")
+    db.set_setting("provider_mode", body.mode)
+    db.set_setting("provider_allowed", allowed)
+    _audit_admin(user, f"model providers: {body.mode}, allowed {', '.join(allowed)}")
+    return provider_policy(user)
+
+
+class ConnectionIn(BaseModel):
+    scope: str = "personal"  # shared | personal
+    kind: str = "hatz"
+    label: str = ""
+    api_key: str = ""   # write-only; blank keeps the stored key
+    base_url: str = ""  # shared connections only (admins), e.g. a Hatz region or an OpenAI-compatible proxy
+
+
+def _connection_for(cid: int, user: dict) -> dict:
+    c = db.one("SELECT * FROM provider_connections WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404)
+    if c["owner_id"] is None and not has_role(user, "admin"):
+        raise HTTPException(403, "Only an admin can change shared connections")
+    if c["owner_id"] is not None and c["owner_id"] != user["id"]:
+        raise HTTPException(404)
+    return c
+
+
+def _check_base_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if url and not url.startswith("https://") and not settings.allow_insecure_agent:
+        raise HTTPException(400, "The base URL must be https://")
+    return url
+
+
+@app.get("/api/providers/connections")
+def list_connections(scope: str = "personal", user=User):
+    if scope == "shared":
+        if not has_role(user, "admin"):
+            raise HTTPException(403)
+        rows = db.q("SELECT * FROM provider_connections WHERE owner_id IS NULL ORDER BY id")
+    else:
+        rows = db.q("SELECT * FROM provider_connections WHERE owner_id=? ORDER BY id", (user["id"],))
+    return [providers.conn_out(r) for r in rows]
+
+
+@app.post("/api/providers/connections")
+def add_connection(body: ConnectionIn, user=User):
+    kind = providers.KINDS.get(body.kind)
+    if not kind:
+        raise HTTPException(400, "Unknown provider")
+    pol = providers.policy()
+    if body.scope == "shared":
+        if not has_role(user, "admin"):
+            raise HTTPException(403)
+        if kind.get("personal_only"):
+            raise HTTPException(400, f"{kind['label']} belongs to one person; it can only be a personal connection.")
+        owner, base = None, _check_base_url(body.base_url)
+    else:
+        if pol["mode"] != "personal":
+            raise HTTPException(400, "This server uses shared model connections set by an admin.")
+        if body.kind not in pol["allowed"]:
+            raise HTTPException(400, f"{kind['label']} isn't allowed on this server.")
+        owner, base = user["id"], ""
+    if kind["key"] and not body.api_key.strip():
+        raise HTTPException(400, "Enter the API key")
+    cid = db.ex("INSERT INTO provider_connections(owner_id,kind,label,secret_enc,base_url,meta,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)", (owner, body.kind, body.label.strip()[:60] or kind["label"],
+                                            encrypt(body.api_key.strip()) if kind["key"] else None, base or None,
+                                            "{}", db.now(), db.now()))
+    if owner is None:
+        _audit_admin(user, f"added shared connection {kind['label']}")
+    return providers.conn_out(db.one("SELECT * FROM provider_connections WHERE id=?", (cid,)))
+
+
+@app.put("/api/providers/connections/{cid}")
+def update_connection(cid: int, body: ConnectionIn, user=User):
+    c = _connection_for(cid, user)
+    base = _check_base_url(body.base_url) if c["owner_id"] is None else c["base_url"]
+    secret = encrypt(body.api_key.strip()) if body.api_key.strip() and providers.KINDS[c["kind"]]["key"] else c["secret_enc"]
+    db.ex("UPDATE provider_connections SET label=?, secret_enc=?, base_url=?, updated_at=? WHERE id=?",
+          (body.label.strip()[:60] or c["label"], secret, base or None, db.now(), cid))
+    providers.forget(cid)
+    if c["owner_id"] is None:
+        _audit_admin(user, f"changed shared connection {c['label']}")
+    return providers.conn_out(db.one("SELECT * FROM provider_connections WHERE id=?", (cid,)))
+
+
+@app.delete("/api/providers/connections/{cid}")
+def delete_connection(cid: int, user=User):
+    c = _connection_for(cid, user)
+    db.ex("DELETE FROM provider_connections WHERE id=?", (cid,))
+    db.ex("UPDATE conversations SET connection_id=NULL WHERE connection_id=?", (cid,))
+    providers.forget(cid)
+    if c["owner_id"] is None:
+        _audit_admin(user, f"removed shared connection {c['label']}")
+    return {"ok": True}
+
+
+@app.post("/api/providers/connections/{cid}/test")
+async def test_connection(cid: int, user=User):
+    c = _connection_for(cid, user)
+    try:
+        ms = await providers.list_models(c, refresh=True)
+    except Exception as e:
+        raise HTTPException(400, f"{type(e).__name__}: {str(e)[:300]}")
+    return {"ok": True, "models": len(ms)}
+
+
+class PastedUrl(BaseModel):
+    url: str
+
+
+@app.post("/api/providers/connections/{cid}/chatgpt/start")
+def chatgpt_start(cid: int, user=User):
+    c = _connection_for(cid, user)
+    if c["kind"] != "chatgpt":
+        raise HTTPException(400)
+    return {"url": providers.chatgpt_start(cid), "redirect_uri": providers.CHATGPT_REDIRECT}
+
+
+@app.post("/api/providers/connections/{cid}/chatgpt/finish")
+async def chatgpt_finish(cid: int, body: PastedUrl, user=User):
+    c = _connection_for(cid, user)
+    if c["kind"] != "chatgpt":
+        raise HTTPException(400)
+    try:
+        meta = await providers.chatgpt_finish(cid, body.url)
+    except (providers.ProviderError, httpx.HTTPError) as e:
+        raise HTTPException(400, str(e))
+    providers.forget(cid)
+    return {"ok": True, "account": meta.get("email", "")}
+
+
+# ------------------------------------------------------------------ sign-in admin ----
+@app.get("/api/admin/sso")
+def get_sso(user=Admin):
+    c = sso.config()
+    return {"enabled": c["enabled"], "tenant_id": c["tenant_id"], "client_id": c["client_id"],
+            "has_client_secret": bool(c["client_secret"]), "password_login": c["password_login"],
+            "source": c["source"], "redirect_uri": sso.redirect_uri(mcp_oauth.public_url()),
+            "require_mfa": settings.require_mfa}
+
+
+@app.put("/api/admin/sso")
+def put_sso(body: dict[str, Any], user=Admin):
+    try:
+        sso.save_config(body)
+    except sso.SsoError as e:
+        raise HTTPException(400, str(e))
+    _audit_admin(user, "changed Microsoft sign-in settings")
+    return get_sso(user)
 
 
 # ----------------------------------------------------------------------- hosts ----
@@ -496,15 +679,21 @@ def _host_out(h: dict) -> dict:
 
 @app.get("/api/hosts")
 def list_hosts(user=User):
-    return [_host_out(h) for h in db.q("SELECT * FROM hosts ORDER BY name")]
+    return [_host_out(h) for h in db.q("SELECT * FROM hosts WHERE owner_id IS ? ORDER BY name", (user["id"],))]
+
+
+def _own_host(hid: int, user: dict) -> dict:
+    h = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
+    if not h or h["owner_id"] != user["id"]:
+        raise HTTPException(404)
+    return h
 
 
 @app.put("/api/hosts/{hid}")
 def update_host(hid: int, body: HostIn, user=Operator):
     if body.default_mode and body.default_mode not in MODES:
         raise HTTPException(400, "bad default_mode")
-    if not db.one("SELECT id FROM hosts WHERE id=?", (hid,)):
-        raise HTTPException(404)
+    _own_host(hid, user)
     try:
         db.ex("UPDATE hosts SET name=?,tags=?,notes=?,default_mode=? WHERE id=?",
               (body.name.strip(), body.tags, body.notes, body.default_mode, hid))
@@ -513,22 +702,26 @@ def update_host(hid: int, body: HostIn, user=Operator):
     return _host_out(db.one("SELECT * FROM hosts WHERE id=?", (hid,)))
 
 
-@app.delete("/api/hosts/{hid}")
-async def delete_host(hid: int, user=Admin):
-    await remote.disconnect(hid, "server removed from Tether")
-    db.ex("DELETE FROM hosts WHERE id=?", (hid,))
-    return {"ok": True}
-
-
 @app.post("/api/hosts/{hid}/disconnect")
 async def disconnect_host(hid: int, user=Operator):
+    h = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
+    if not h or (h["owner_id"] != user["id"] and not has_role(user, "admin")):
+        raise HTTPException(404)
     await remote.disconnect(hid, f"ended by {user['username']}")
+    if h["owner_id"] != user["id"]:
+        _audit_admin(user, f"ended the session on {h['name']}")
     return {"ok": True}
 
 
 @app.get("/api/sessions")
 def sessions(user=User):
-    return remote.status()
+    return [s for s in remote.status() if s["owner_id"] == user["id"]]
+
+
+@app.get("/api/admin/sessions")
+def all_sessions(user=Admin):
+    names = {u["id"]: u["username"] for u in db.q("SELECT id, username FROM users")}
+    return [{**s, "owner": names.get(s["owner_id"], s["started_by"])} for s in remote.status()]
 
 
 # ----------------------------------------------------------- connect-back sessions ----
@@ -541,7 +734,7 @@ def new_join_code(body: JoinIn, user=Operator):
     base = mcp_oauth.public_url()
     if not base.startswith("https://") and not settings.allow_insecure_agent:
         raise HTTPException(400, "Set PUBLIC_URL to this server's https:// address (the port-forwarded name) first.")
-    code, exp = enrollment.new_code(user["username"], body.label[:80])
+    code, exp = enrollment.new_code(user["username"], body.label[:80], user["id"])
     url = f"{base}/c/{code}"
     return {"code": code, "expires_at": exp, "url": url,
             "command": f"[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '{url}' | iex",
@@ -589,8 +782,9 @@ async def ws_agent(ws: WebSocket):
         return
     info = {k: (str(v)[:300] if not isinstance(v, bool) else v) for k, v in (hello.get("info") or {}).items()}
     info["ConnectedFrom"] = peer
-    host = upsert_host(info)
-    if grant.label and host["name"] != grant.label and not db.one("SELECT id FROM hosts WHERE name=?", (grant.label,)):
+    host = upsert_host(info, grant.owner_id)
+    if grant.label and host["name"] != grant.label and not db.one(
+            "SELECT id FROM hosts WHERE name=? AND owner_id IS ?", (grant.label, grant.owner_id)):
         db.ex("UPDATE hosts SET name=? WHERE id=?", (grant.label, host["id"]))
         host = db.one("SELECT * FROM hosts WHERE id=?", (host["id"],))
     session = AgentSession(host, ws, info, grant.created_by, peer)
@@ -637,7 +831,22 @@ class McpIn(BaseModel):
     oauth_scope: str | None = None
 
 
-def _validate_mcp(body: McpIn) -> None:
+def _validate_mcp(body: McpIn, user: dict, shared: bool, sid: int | None = None) -> None:
+    body.name = body.name.strip()
+    if not __import__("re").match(r"^[A-Za-z0-9_-]{1,40}$", body.name):
+        raise HTTPException(400, "Use letters, digits, - and _ for the name (it prefixes the tool names)")
+    if not shared:
+        # Personal servers: remote HTTP only. A stdio server would run a program inside Tether's container,
+        # and a URL inside the network would let anyone reach internal services through Tether.
+        if body.transport != "http":
+            raise HTTPException(400, "Personal MCP servers must be remote (HTTP). Ask an admin for a local one.")
+        if _is_private_url(body.url or "") or not (body.url or "").startswith("https://"):
+            raise HTTPException(400, "Personal MCP servers must be public https:// URLs.")
+    owner = None if shared else user["id"]
+    clash = db.q("SELECT id FROM mcp_servers WHERE lower(name)=lower(?) AND (owner_id IS NULL OR owner_id IS ? "
+                 "OR ? IS NULL) AND id IS NOT ?", (body.name, owner, owner, sid))
+    if clash:
+        raise HTTPException(400, "That name is already used" + ("" if shared else " (by you or a shared server)"))
     if body.transport not in ("stdio", "http"):
         raise HTTPException(400, "transport must be stdio or http")
     if body.auth_type not in ("none", "headers", "oauth"):
@@ -648,12 +857,34 @@ def _validate_mcp(body: McpIn) -> None:
         raise HTTPException(400, "Enter the server URL")
 
 
+def _mcp_row(sid: int, user: dict) -> dict:
+    """The server, if this person may manage it: shared ones need an admin, personal ones their owner."""
+    r = db.one("SELECT * FROM mcp_servers WHERE id=?", (sid,))
+    if not r or (r["owner_id"] is not None and r["owner_id"] != user["id"]):
+        raise HTTPException(404)
+    if r["owner_id"] is None and not has_role(user, "admin"):
+        raise HTTPException(403, "Only an admin can change shared MCP servers")
+    return r
+
+
 @app.get("/api/mcp")
-def list_mcp(user=User):
+def list_mcp(scope: str = "shared", user=User):
     status = {s["id"]: s for s in mcp.status()}
     out = []
-    for r in db.q("SELECT * FROM mcp_servers ORDER BY name"):
+    if scope == "personal":
+        rows = db.q("SELECT * FROM mcp_servers WHERE owner_id=? ORDER BY name", (user["id"],))
+    else:
+        rows = db.q("SELECT * FROM mcp_servers WHERE owner_id IS NULL ORDER BY name")
+    admin = has_role(user, "admin")
+    for r in rows:
+        if r["owner_id"] is None and not admin:  # others see which shared tools exist, not how they're set up
+            st = status.get(r["id"], {"status": "stopped", "tools": []})
+            out.append({"id": r["id"], "name": r["name"], "transport": r["transport"], "shared": True,
+                        "enabled": bool(r["enabled"]), "status": st["status"], "tools": st["tools"], "error": "",
+                        "auth_type": r["auth_type"], "auth_url": ""})
+            continue
         out.append({"id": r["id"], "name": r["name"], "transport": r["transport"], "command": r["command"],
+                     "shared": r["owner_id"] is None,
                      "args": json.loads(r["args"] or "[]"), "url": r["url"], "enabled": bool(r["enabled"]),
                      "has_env": bool(r["env_enc"]), "has_headers": bool(r["headers_enc"]),
                      "auth_type": r["auth_type"], "oauth_scope": r["oauth_scope"],
@@ -665,31 +896,34 @@ def list_mcp(user=User):
 
 
 @app.get("/api/mcp/oauth/redirect-uri")
-def mcp_redirect_uri(user=Admin):
+def mcp_redirect_uri(user=User):
     return {"redirect_uri": mcp_oauth.redirect_uri(), "public_url_from_env": bool(settings.public_url)}
 
 
 @app.post("/api/mcp")
-async def create_mcp(body: McpIn, user=Admin):
-    _validate_mcp(body)
+async def create_mcp(body: McpIn, scope: str = "shared", user=Operator):
+    shared = scope != "personal"
+    if shared and not has_role(user, "admin"):
+        raise HTTPException(403, "Only an admin can add shared MCP servers")
+    _validate_mcp(body, user, shared)
     sid = db.ex("INSERT INTO mcp_servers(name,transport,command,args,env_enc,url,headers_enc,enabled,created_at,"
-                "auth_type,oauth_client_id,oauth_client_secret_enc,oauth_scope) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "auth_type,oauth_client_id,oauth_client_secret_enc,oauth_scope,owner_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (body.name, body.transport, body.command, json.dumps(body.args),
                  encrypt(json.dumps(body.env)) if body.env else None, body.url,
                  encrypt(json.dumps(body.headers)) if body.headers else None, int(body.enabled), db.now(),
                  body.auth_type, body.oauth_client_id or None, encrypt(body.oauth_client_secret),
-                 body.oauth_scope or None))
+                 body.oauth_scope or None, None if shared else user["id"]))
+    if shared:
+        _audit_admin(user, f"added shared MCP server {body.name}")
     if body.enabled:
         await mcp.start(sid)
     return {"id": sid}
 
 
 @app.put("/api/mcp/{sid}")
-async def update_mcp(sid: int, body: McpIn, user=Admin):
-    _validate_mcp(body)
-    r = db.one("SELECT * FROM mcp_servers WHERE id=?", (sid,))
-    if not r:
-        raise HTTPException(404)
+async def update_mcp(sid: int, body: McpIn, user=Operator):
+    r = _mcp_row(sid, user)
+    _validate_mcp(body, user, r["owner_id"] is None, sid)
     secret = encrypt(body.oauth_client_secret) if body.oauth_client_secret else r["oauth_client_secret_enc"]
     if not body.oauth_client_id:
         secret = None
@@ -710,14 +944,16 @@ async def update_mcp(sid: int, body: McpIn, user=Admin):
 
 
 @app.post("/api/mcp/{sid}/restart")
-async def restart_mcp(sid: int, user=Admin):
+async def restart_mcp(sid: int, user=Operator):
+    _mcp_row(sid, user)
     st = await mcp.start(sid)
     return {"status": st.status, "error": st.error, "auth_url": st.auth_url}
 
 
 @app.post("/api/mcp/{sid}/oauth/reset")
-async def reset_mcp_oauth(sid: int, user=Admin):
+async def reset_mcp_oauth(sid: int, user=Operator):
     """Sign out: forget tokens and the registered client, then start a fresh sign-in."""
+    _mcp_row(sid, user)
     await mcp.stop(sid)
     mcp_oauth.reset(sid)
     st = await mcp.start(sid)
@@ -759,7 +995,10 @@ async def mcp_oauth_callback(state: str = "", code: str | None = None, error: st
 
 
 @app.delete("/api/mcp/{sid}")
-async def delete_mcp(sid: int, user=Admin):
+async def delete_mcp(sid: int, user=Operator):
+    r = _mcp_row(sid, user)
+    if r["owner_id"] is None:
+        _audit_admin(user, f"removed shared MCP server {r['name']}")
     await mcp.stop(sid)
     db.ex("DELETE FROM mcp_servers WHERE id=?", (sid,))
     return {"ok": True}
@@ -829,7 +1068,7 @@ def run_workflow(wid: int, body: RunWorkflowIn, user=Operator, _wf=WorkflowsOn):
     host = db.one("SELECT * FROM hosts WHERE id=?", (body.host_id,)) if body.host_id else None
     mode = body.mode or wf["default_mode"] or (host or {}).get("default_mode") or "approve"
     title = f"{wf['name']}" + (f" · {host['name']}" if host else "")
-    cid = _new_conversation(title, body.model, mode, body.host_id, user["username"])
+    cid = _new_conversation(title, body.model, mode, body.host_id, user)
     runners.get(cid).submit(workflows.render(wf, body.args), user["username"])
     return {"conversation_id": cid}
 
@@ -841,31 +1080,50 @@ class ConvIn(BaseModel):
     mode: str | None = None
     host_id: int | None = None
     web_search: bool | None = None
+    connection_id: int | None = None
+
+
+def _check_conv_refs(fields: dict, user: dict) -> None:
+    if fields.get("mode") and fields["mode"] not in MODES:
+        raise HTTPException(400, "bad mode")
+    if fields.get("host_id") and not db.one("SELECT id FROM hosts WHERE id=? AND owner_id=?", (fields["host_id"], user["id"])):
+        raise HTTPException(400, "You can only attach your own servers")
+    if fields.get("connection_id") and fields["connection_id"] not in {c["id"] for c in providers.usable_connections(user["id"])}:
+        raise HTTPException(400, "That model connection isn't available to you")
 
 
 def _new_conversation(title: str | None, model: str | None, mode: str | None, host_id: int | None,
-                      created_by: str | None = None) -> int:
-    if mode and mode not in MODES:
-        raise HTTPException(400, "bad mode")
+                      user: dict, connection_id: int | None = None) -> int:
+    _check_conv_refs({"mode": mode, "host_id": host_id, "connection_id": connection_id}, user)
     host = db.one("SELECT * FROM hosts WHERE id=?", (host_id,)) if host_id else None
-    return db.ex("INSERT INTO conversations(title,model,mode,host_id,created_at,updated_at,created_by) "
-                 "VALUES(?,?,?,?,?,?,?)",
+    return db.ex("INSERT INTO conversations(title,model,mode,host_id,created_at,updated_at,created_by,owner_id,connection_id) "
+                 "VALUES(?,?,?,?,?,?,?,?,?)",
                  (title or "New conversation", model or cfg("default_model"),
-                  mode or (host or {}).get("default_mode") or "approve", host_id, db.now(), db.now(), created_by))
+                  mode or (host or {}).get("default_mode") or "approve", host_id, db.now(), db.now(),
+                  user["username"], user["id"], connection_id))
+
+
+def _may_read(c: dict, user: dict) -> bool:
+    return c["owner_id"] == user["id"] or has_role(user, "admin")
 
 
 @app.get("/api/conversations")
-def list_conversations(user=User):
-    rows = db.q("SELECT c.*, h.name AS host_name FROM conversations c LEFT JOIN hosts h ON h.id=c.host_id "
-                "ORDER BY c.updated_at DESC LIMIT 300")
+def list_conversations(all: bool = False, user=User):
+    sql = ("SELECT c.*, h.name AS host_name, u.username AS owner FROM conversations c "
+           "LEFT JOIN hosts h ON h.id=c.host_id LEFT JOIN users u ON u.id=c.owner_id ")
+    if all and has_role(user, "admin"):
+        rows = db.q(sql + "ORDER BY c.updated_at DESC LIMIT 500")
+    else:
+        rows = db.q(sql + "WHERE c.owner_id=? ORDER BY c.updated_at DESC LIMIT 300", (user["id"],))
     for r in rows:
         r["running"] = runners.runners.get(r["id"]).running if r["id"] in runners.runners else False
+        r["mine"] = r["owner_id"] == user["id"]
     return rows
 
 
 @app.post("/api/conversations")
 def create_conversation(body: ConvIn, user=Operator):
-    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user["username"])
+    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user, body.connection_id)
     if body.web_search:
         db.ex("UPDATE conversations SET web_search=1 WHERE id=?", (cid,))
     return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
@@ -873,21 +1131,29 @@ def create_conversation(body: ConvIn, user=Operator):
 
 @app.get("/api/conversations/{cid}")
 def get_conversation(cid: int, user=User):
-    c = db.one("SELECT c.*, h.name AS host_name FROM conversations c LEFT JOIN hosts h ON h.id=c.host_id WHERE c.id=?", (cid,))
-    if not c:
+    c = db.one("SELECT c.*, h.name AS host_name, u.username AS owner FROM conversations c "
+               "LEFT JOIN hosts h ON h.id=c.host_id LEFT JOIN users u ON u.id=c.owner_id WHERE c.id=?", (cid,))
+    if not c or not _may_read(c, user):
         raise HTTPException(404)
     msgs = db.q("SELECT id, role, content, meta, created_at FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
     for m in msgs:
         m["content"] = json.loads(m["content"])
         m["meta"] = json.loads(m["meta"] or "{}")
-    return {**c, "messages": msgs}
+    return {**c, "mine": c["owner_id"] == user["id"], "messages": msgs}
+
+
+def _own_conversation(cid: int, user: dict) -> dict:
+    c = db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    if not c or c["owner_id"] != user["id"]:
+        raise HTTPException(404)
+    return c
 
 
 @app.patch("/api/conversations/{cid}")
 def patch_conversation(cid: int, body: ConvIn, user=Operator):
+    _own_conversation(cid, user)
     fields = body.model_dump(exclude_unset=True)
-    if "mode" in fields and fields["mode"] not in MODES:
-        raise HTTPException(400, "bad mode")
+    _check_conv_refs(fields, user)
     if "web_search" in fields:
         fields["web_search"] = 1 if fields["web_search"] else 0
     for k, v in fields.items():
@@ -900,9 +1166,9 @@ def patch_conversation(cid: int, body: ConvIn, user=Operator):
 
 @app.delete("/api/conversations/{cid}")
 async def delete_conversation(cid: int, user=Operator):
-    c = db.one("SELECT created_by FROM conversations WHERE id=?", (cid,))
-    if c and c["created_by"] and c["created_by"] != user["username"] and not has_role(user, "admin"):
-        raise HTTPException(403, "Only the owner or an admin can delete this conversation")
+    c = db.one("SELECT owner_id FROM conversations WHERE id=?", (cid,))
+    if not c or (c["owner_id"] != user["id"] and not has_role(user, "admin")):
+        raise HTTPException(404)
     r = runners.runners.get(cid)
     if r:
         await r.stop()
@@ -915,9 +1181,11 @@ async def delete_conversation(cid: int, user=Operator):
 @app.websocket("/ws/conversations/{cid}")
 async def ws_conversation(ws: WebSocket, cid: int):
     user = ws_user(ws)
-    if not user or not _origin_ok(ws) or not db.one("SELECT id FROM conversations WHERE id=?", (cid,)):
+    conv = db.one("SELECT owner_id FROM conversations WHERE id=?", (cid,)) if user else None
+    if not user or not _origin_ok(ws) or not conv or not _may_read(conv, user):
         await ws.close(code=4401)
         return
+    owner = conv["owner_id"] == user["id"]
     await ws.accept()
     runner = runners.get(cid)
     q: asyncio.Queue = asyncio.Queue()
@@ -934,8 +1202,8 @@ async def ws_conversation(ws: WebSocket, cid: int):
             msg = await ws.receive_json()
             t = msg.get("type")
             try:
-                if t in ("user_message", "approval", "stop") and not has_role(user, "operator"):
-                    await ws.send_json({"type": "error", "message": "Your account is view-only."})
+                if t in ("user_message", "approval", "stop") and not (owner and has_role(user, "operator")):
+                    await ws.send_json({"type": "error", "message": "Only the person who started this chat can use it."})
                     continue
                 if t == "user_message" and msg.get("text", "").strip():
                     runner.submit(msg["text"], user["username"])
@@ -960,7 +1228,7 @@ async def ws_console(ws: WebSocket, hid: int):
     """Direct interactive shell for the engineer. Commands typed here are audited but need no approval."""
     user = ws_user(ws)
     host = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
-    if not user or not host or not _origin_ok(ws) or not has_role(user, "operator"):
+    if not user or not host or host["owner_id"] != user["id"] or not _origin_ok(ws) or not has_role(user, "operator"):
         await ws.close(code=4401)
         return
     await ws.accept()
@@ -1005,12 +1273,14 @@ async def ws_console(ws: WebSocket, hid: int):
 # ----------------------------------------------------------------- audit/stats ----
 @app.get("/api/audit")
 def audit(host: str | None = None, tool: str | None = None, decision: str | None = None, q: str | None = None,
-          limit: int = 200, offset: int = 0, user=User):
+          username: str | None = None, limit: int = 200, offset: int = 0, user=Admin):
     where, params = [], []
     if host:
         where.append("host=?"); params.append(host)
     if tool:
         where.append("tool=?"); params.append(tool)
+    if username:
+        where.append("username=?"); params.append(username)
     if decision:
         where.append("decision LIKE ?"); params.append(f"%{decision}%")
     if q:
@@ -1021,29 +1291,73 @@ def audit(host: str | None = None, tool: str | None = None, decision: str | None
 
 @app.get("/api/stats")
 def stats(days: int = 30, user=User):
+    """Your own activity (the admin panel has everyone's)."""
     since = time.time() - days * 86400
     day = "strftime('%Y-%m-%d', ts, 'unixepoch')"
+    uid, name = user["id"], user["username"]
     return {
         "tokens_by_day": db.q(f"SELECT {day} AS day, SUM(input_tokens) AS input, SUM(output_tokens) AS output "
-                              "FROM usage WHERE ts>? GROUP BY day ORDER BY day", (since,)),
+                              "FROM usage WHERE ts>? AND user_id=? GROUP BY day ORDER BY day", (since, uid)),
         "tokens_by_model": db.q("SELECT model, SUM(input_tokens)+SUM(output_tokens) AS tokens, COUNT(*) AS calls "
-                                "FROM usage WHERE ts>? GROUP BY model ORDER BY tokens DESC", (since,)),
+                                "FROM usage WHERE ts>? AND user_id=? GROUP BY model ORDER BY tokens DESC", (since, uid)),
         "commands_by_day": db.q(f"SELECT {day} AS day, SUM(ok=1) AS ok, SUM(ok=0) AS failed FROM audit WHERE ts>? "
-                                "GROUP BY day ORDER BY day", (since,)),
+                                "AND username=? AND tool NOT IN ('sign-in','admin','users','session') "
+                                "GROUP BY day ORDER BY day", (since, name)),
         "commands_by_host": db.q("SELECT COALESCE(host,'-') AS host, COUNT(*) AS commands FROM audit WHERE ts>? "
-                                 "GROUP BY host ORDER BY commands DESC LIMIT 15", (since,)),
-        "decisions": db.q("SELECT decision, COUNT(*) AS count FROM audit WHERE ts>? GROUP BY decision "
-                          "ORDER BY count DESC", (since,)),
-        "risk": db.q("SELECT COALESCE(risk,'user') AS risk, COUNT(*) AS count FROM audit WHERE ts>? GROUP BY risk", (since,)),
+                                 "AND username=? AND tool NOT IN ('sign-in','admin','users','session') "
+                                 "GROUP BY host ORDER BY commands DESC LIMIT 15", (since, name)),
+        "decisions": db.q("SELECT decision, COUNT(*) AS count FROM audit WHERE ts>? AND username=? "
+                          "AND tool NOT IN ('sign-in','admin','users','session') GROUP BY decision "
+                          "ORDER BY count DESC", (since, name)),
+        "risk": db.q("SELECT COALESCE(risk,'user') AS risk, COUNT(*) AS count FROM audit WHERE ts>? AND username=? "
+                     "AND tool NOT IN ('sign-in','admin','users','session') GROUP BY risk", (since, name)),
         "totals": {
-            "hosts": db.one("SELECT COUNT(*) AS n FROM hosts")["n"],
-            "conversations": db.one("SELECT COUNT(*) AS n FROM conversations WHERE created_at>?", (since,))["n"],
-            "commands": db.one("SELECT COUNT(*) AS n FROM audit WHERE ts>?", (since,))["n"],
-            "tokens": db.one("SELECT COALESCE(SUM(input_tokens+output_tokens),0) AS n FROM usage WHERE ts>?", (since,))["n"],
-            "active_sessions": len(remote.sessions),
-            "mcp_tools": len(mcp.all_tools()),
+            "hosts": db.one("SELECT COUNT(*) AS n FROM hosts WHERE owner_id=?", (uid,))["n"],
+            "conversations": db.one("SELECT COUNT(*) AS n FROM conversations WHERE created_at>? AND owner_id=?",
+                                    (since, uid))["n"],
+            "commands": db.one("SELECT COUNT(*) AS n FROM audit WHERE ts>? AND username=? "
+                               "AND tool NOT IN ('sign-in','admin','users','session')", (since, name))["n"],
+            "tokens": db.one("SELECT COALESCE(SUM(input_tokens+output_tokens),0) AS n FROM usage WHERE ts>? "
+                             "AND user_id=?", (since, uid))["n"],
+            "active_sessions": sum(1 for s in remote.status() if s["owner_id"] == uid),
+            "mcp_tools": len(mcp.all_tools(uid)),
         },
-        "recent": db.q("SELECT id, ts, host, tool, command, decision, ok, duration_ms FROM audit ORDER BY ts DESC LIMIT 12"),
+        "recent": db.q("SELECT id, ts, host, tool, command, decision, ok, duration_ms FROM audit WHERE username=? "
+                       "AND tool NOT IN ('sign-in','admin','users','session') ORDER BY ts DESC LIMIT 12", (name,)),
+    }
+
+
+@app.get("/api/admin/usage")
+def usage_by_user(days: int = 30, user=Admin):
+    since = time.time() - days * 86400
+    users = db.q("SELECT id, username, display_name, role, disabled, last_login FROM users ORDER BY username")
+    tok = {r["user_id"]: r for r in db.q(
+        "SELECT user_id, SUM(input_tokens) AS input, SUM(output_tokens) AS output, COUNT(*) AS calls "
+        "FROM usage WHERE ts>? GROUP BY user_id", (since,))}
+    convs = {r["owner_id"]: r["n"] for r in db.q(
+        "SELECT owner_id, COUNT(*) AS n FROM conversations WHERE created_at>? GROUP BY owner_id", (since,))}
+    cmds = {r["username"]: r for r in db.q(
+        "SELECT username, COUNT(*) AS n, SUM(decision LIKE 'denied%' OR decision='denied') AS denied FROM audit "
+        "WHERE ts>? AND tool NOT IN ('sign-in','admin','users','session') GROUP BY username", (since,))}
+    live = {}
+    for s in remote.status():
+        live[s["owner_id"]] = live.get(s["owner_id"], 0) + 1
+    rows = []
+    for u in users:
+        t = tok.get(u["id"]) or {}
+        c = cmds.get(u["username"]) or {}
+        rows.append({**u, "input_tokens": t.get("input") or 0, "output_tokens": t.get("output") or 0,
+                     "model_calls": t.get("calls") or 0, "conversations": convs.get(u["id"], 0),
+                     "commands": c.get("n") or 0, "denied": c.get("denied") or 0, "live_sessions": live.get(u["id"], 0)})
+    day = "strftime('%Y-%m-%d', ts, 'unixepoch')"
+    return {
+        "users": rows,
+        "by_model": db.q("SELECT COALESCE(u.username,'(before per-user usage)') AS username, g.provider, g.model, "
+                         "SUM(g.input_tokens) AS input, SUM(g.output_tokens) AS output, COUNT(*) AS calls "
+                         "FROM usage g LEFT JOIN users u ON u.id=g.user_id WHERE g.ts>? "
+                         "GROUP BY g.user_id, g.provider, g.model ORDER BY input+output DESC", (since,)),
+        "tokens_by_day": db.q(f"SELECT {day} AS day, SUM(input_tokens) AS input, SUM(output_tokens) AS output "
+                              "FROM usage WHERE ts>? GROUP BY day ORDER BY day", (since,)),
     }
 
 

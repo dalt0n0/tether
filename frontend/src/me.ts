@@ -10,7 +10,8 @@ export interface Me {
   must_change_password: boolean;
   mfa_enabled: boolean;
   require_mfa: boolean;
-  has_api_key: boolean;
+  has_provider: boolean;
+  provider_mode: "shared" | "personal";
   [k: string]: any;
 }
 
@@ -24,7 +25,7 @@ export function useMe() {
 }
 
 export const ROLE_INFO: Record<Role, string> = {
-  viewer: "Sees conversations, sessions, dashboards and the audit log. Can't run anything.",
-  operator: "Chats with the agent, approves commands, uses the console, and connects servers.",
-  admin: "Everything, plus users, settings and MCP servers.",
+  viewer: "Signs in and sees their own dashboard. Can't run the agent or connect servers.",
+  operator: "Chats with the agent, approves commands, uses the console, connects servers, and adds their own MCP servers. Their chats and sessions are private.",
+  admin: "Everything, plus the admin panel: users, model providers, shared MCP servers, all sessions, usage, the audit log and sign-in settings.",
 };

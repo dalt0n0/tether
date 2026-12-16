@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, Conversation, fmtTime, Host, Mode, wsUrl } from "../api";
-import ModelSelect from "../components/ModelSelect";
+import ModelSelect, { lastModel } from "../components/ModelSelect";
 import ToolCard, { Approval, ApprovalCard, ToolItem } from "../components/ToolCard";
 import { useMe } from "../me";
 
@@ -46,7 +46,7 @@ function itemsFromMessages(messages: any[]): Item[] {
 
 export default function Chat() {
   const { can } = useMe();
-  const canRun = can("operator");
+  const [allUsers, setAllUsers] = useState(false);
   const { id } = useParams();
   const cid = id ? Number(id) : null;
   const nav = useNavigate();
@@ -65,7 +65,7 @@ export default function Chat() {
   const stick = useRef(true);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const loadConvs = useCallback(() => api<Conversation[]>("/api/conversations").then(setConvs), []);
+  const loadConvs = useCallback(() => api<Conversation[]>(`/api/conversations${allUsers ? "?all=true" : ""}`).then(setConvs), [allUsers]);
   useEffect(() => {
     loadConvs();
     api<Host[]>("/api/hosts").then(setHosts);
@@ -188,7 +188,11 @@ export default function Chat() {
   };
 
   const newChat = async (opts: Partial<Conversation> = {}) => {
-    const c = await api("/api/conversations", { body: { model: conv?.model, mode: conv?.mode, host_id: conv?.host_id, ...opts } });
+    // Start from this chat's choices if it's ours, else from the model last picked.
+    const base = conv && conv.mine !== false
+      ? { model: conv.model, mode: conv.mode, host_id: conv.host_id, connection_id: conv.connection_id }
+      : lastModel();
+    const c = await api("/api/conversations", { body: { ...base, ...opts } });
     await loadConvs();
     nav(`/chat/${c.id}`);
     return c;
@@ -230,14 +234,17 @@ export default function Chat() {
     wsRef.current?.send(JSON.stringify({ type: "approval", approval_id: a.approval_id, ...d }));
   };
 
+  const mine = !conv || conv.mine !== false;
+  const canRun = can("operator") && mine;
   const shown = convs.filter((c) => !filter || `${c.title} ${c.host_name || ""}`.toLowerCase().includes(filter.toLowerCase()));
   const pending = Object.values(approvals);
 
   return (
     <div className="chat-layout">
       <div className="conv-list">
-        {canRun && <button className="btn primary full" onClick={() => newChat({ host_id: null as any })}>+ New chat</button>}
+        {can("operator") && <button className="btn primary full" onClick={() => newChat({ host_id: null as any })}>+ New chat</button>}
         <input className="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        {can("admin") && <label className="check small"><input type="checkbox" checked={allUsers} onChange={(e) => setAllUsers(e.target.checked)} /> Everyone's chats</label>}
         <div className="conv-scroll">
           {shown.map((c) => (
             <Link key={c.id} to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")}>
@@ -247,7 +254,7 @@ export default function Chat() {
               </div>
               <div className="muted small">
                 {c.host_name ? `${c.host_name} · ` : ""}
-                {c.created_by ? `${c.created_by} · ` : ""}
+                {allUsers && c.owner ? `${c.owner} · ` : ""}
                 {fmtTime(c.updated_at)}
               </div>
             </Link>
@@ -259,7 +266,8 @@ export default function Chat() {
         <div className="chat-head">
           <div className="chat-title">{conv?.title || "New chat"}</div>
           <fieldset className="head-controls" disabled={!canRun}>
-          <ModelSelect value={conv?.model || "sonnet"} onChange={(m) => (conv ? patch({ model: m }) : newChat({ model: m }))} />
+          <ModelSelect value={conv?.model || lastModel().model || "sonnet"} connectionId={conv ? conv.connection_id : lastModel().connection_id}
+            onChange={(m, c) => (conv ? patch({ model: m, connection_id: c }) : newChat({ model: m, connection_id: c }))} />
           <div className="seg" title={MODE_INFO[conv?.mode || "approve"].hint}>
             {(Object.keys(MODE_INFO) as Mode[]).map((m) => (
               <button key={m} className={(conv?.mode || "approve") === m ? `on mode-${m}` : ""} onClick={() => (conv ? patch({ mode: m }) : newChat({ mode: m }))}>
@@ -312,7 +320,7 @@ export default function Chat() {
               <div key={it.id + i}>
                 <ToolCard t={it} />
                 {a && (canRun ? <ApprovalCard a={a} onDecide={(d) => decide(a, d)} />
-                  : <div className="notice">Waiting for an operator to approve this command.</div>)}
+                  : <div className="notice">Waiting for {conv?.owner || "the chat's owner"} to approve this command.</div>)}
               </div>
             );
           })}
@@ -320,7 +328,9 @@ export default function Chat() {
           <div ref={endRef} />
         </div>
 
-        {!canRun ? <div className="composer muted small">Your account is view-only. Ask an admin for the operator role to run the agent.</div> : <div className="composer">
+        {!canRun ? <div className="composer muted small">{!mine
+          ? `This is ${conv?.owner || "someone else"}'s chat. You can read it; only they can use it.`
+          : "Your account is view-only. Ask an admin for the operator role to run the agent."}</div> : <div className="composer">
           <textarea
             placeholder={conv?.host_name ? `Ask about ${conv.host_name}… (/help for commands)` : "Describe the problem… (/connect <host> to attach a server)"}
             value={input}
