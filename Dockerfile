@@ -7,7 +7,7 @@ COPY frontend/ ./
 RUN HZ_OUT_DIR=/ui/dist npx vite build
 
 # ---- runtime ----
-FROM python:3.12-slim
+FROM python:3.15-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data STATIC_DIR=/app/static \
     HOME=/tmp NPM_CONFIG_CACHE=/tmp/npm UV_CACHE_DIR=/tmp/uv
 # nodejs/npm + uv only so stdio MCP servers (npx / uvx) can run.
