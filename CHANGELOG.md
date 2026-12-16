@@ -6,6 +6,8 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
 ### Added
 
 - **File attachments in chat.** Images, PDFs, Word, Excel and PowerPoint files, and text files (logs, scripts,
@@ -114,5 +116,6 @@ This release includes three internal security reviews. Their main results are be
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
   renamed.
 
-[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/dalt0n0/tether/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dalt0n0/tether/releases/tag/v1.0.0
