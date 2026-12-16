@@ -10,6 +10,10 @@ Kinds:
   openrouter  OpenRouter, Chat Completions (API key)
   chatgpt     A person's ChatGPT plan via OpenAI's "Sign in with ChatGPT" for open-source apps
               (Responses API). Personal only: one plan belongs to one person.
+  custom      Any OpenAI-compatible server: Ollama, vLLM, LM Studio, LiteLLM, llama.cpp, a company gateway.
+              Plain http and private addresses are allowed, so only admins add these (shared only).
+  bedrock     AWS Bedrock through the Converse API, signed with SigV4 (access keys) or a Bedrock API key.
+              Shared only.
 
 Claude.ai (Pro/Max) subscriptions are deliberately not supported: Anthropic does not allow third-party
 apps to offer Claude.ai sign-in or to route requests through consumer plan credentials.
@@ -18,13 +22,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit
 
 import httpx
 from anthropic import AsyncAnthropic
@@ -42,8 +48,12 @@ KINDS: dict[str, dict] = {
     "openrouter": {"label": "OpenRouter", "api": "chat", "base": "https://openrouter.ai/api/v1", "key": True},
     "chatgpt": {"label": "ChatGPT plan", "api": "responses", "base": "https://api.openai.com/v1", "key": False,
                 "personal_only": True},
+    "custom": {"label": "Local / custom (OpenAI-compatible)", "api": "chat", "base": "", "key": "optional",
+               "shared_only": True},
+    "bedrock": {"label": "AWS Bedrock", "api": "bedrock", "base": "", "key": True, "shared_only": True},
 }
 FALLBACK_CONTEXT = 128_000
+CUSTOM_CONTEXT = 32_768  # local models usually run with far less than the cloud's 128k
 _NO_STREAM: set[tuple[str, str]] = set()  # (kind, model) whose streaming failed once
 
 
@@ -71,16 +81,29 @@ class Hooks:
 def policy() -> dict:
     allowed = db.get_setting("provider_allowed") or list(KINDS)
     return {"mode": db.get_setting("provider_mode") or "shared",  # shared | personal
-            "allowed": [k for k in allowed if k in KINDS]}
+            "allowed": [k for k in allowed if k in KINDS and not KINDS[k].get("shared_only")]}
+
+
+def meta_of(c: dict) -> dict:
+    return json.loads(c.get("meta") or "{}")
+
+
+def usable(c: dict) -> bool:
+    """Has what it needs to make a request (a key, a sign-in, or a key-less local server)."""
+    return bool(c.get("secret_enc")) or KINDS[c["kind"]]["key"] == "optional"
 
 
 def conn_out(c: dict) -> dict:
-    meta = json.loads(c.get("meta") or "{}")
+    meta = meta_of(c)
+    auth = ""
+    if c["kind"] == "bedrock" and c.get("secret_enc"):
+        auth = (json.loads(decrypt(c["secret_enc"]) or "{}")).get("auth", "")
     return {"id": c["id"], "kind": c["kind"], "label": c["label"] or KINDS[c["kind"]]["label"],
             "kind_label": KINDS[c["kind"]]["label"], "base_url": c.get("base_url") or "",
             "shared": c["owner_id"] is None, "has_secret": bool(c.get("secret_enc")),
             "account": meta.get("email") or "", "signed_in": bool(c.get("secret_enc")) or c["kind"] != "chatgpt",
-            "updated_at": c.get("updated_at")}
+            "region": meta.get("region") or "", "models": meta.get("models") or [], "context": meta.get("context") or 0,
+            "auth": auth, "updated_at": c.get("updated_at")}
 
 
 def usable_connections(user_id: int) -> list[dict]:
@@ -92,7 +115,7 @@ def usable_connections(user_id: int) -> list[dict]:
     else:
         rows = db.q("SELECT * FROM provider_connections WHERE owner_id IS NULL ORDER BY id")
         rows = [r for r in rows if not KINDS[r["kind"]].get("personal_only")]
-    return [r for r in rows if r.get("secret_enc")]
+    return [r for r in rows if usable(r)]
 
 
 def resolve(conn_id: int | None, user_id: int) -> dict:
@@ -157,6 +180,10 @@ async def list_models(c: dict, refresh: bool = False) -> list[dict]:
             out = [{"id": m["id"], "name": m["id"], "group": "OpenAI", "context": FALLBACK_CONTEXT}
                    for m in r.json().get("data", [])
                    if m["id"].startswith(("gpt-", "o1", "o3", "o4", "o5", "chatgpt-")) and not any(s in m["id"] for s in skip)]
+        elif kind == "custom":
+            out = await _custom_models(h, c)
+        elif kind == "bedrock":
+            out = await _bedrock_models(h, c)
         else:  # chatgpt
             tok = await chatgpt_access_token(c)
             r = await h.get(f"{_base(c)}/models", headers={"Authorization": f"Bearer {tok}"})
@@ -169,10 +196,34 @@ async def list_models(c: dict, refresh: bool = False) -> list[dict]:
     return out
 
 
+def _manual_models(c: dict, group: str, context: int) -> list[dict]:
+    return [{"id": m, "name": m, "group": group, "context": context} for m in meta_of(c).get("models") or []]
+
+
+async def _custom_models(h: httpx.AsyncClient, c: dict) -> list[dict]:
+    """The server's /models list, plus any model names the admin typed in (for servers without one)."""
+    ctx = int(meta_of(c).get("context") or CUSTOM_CONTEXT)
+    manual = _manual_models(c, c.get("label") or "Custom", ctx)
+    key = decrypt(c["secret_enc"]) if c.get("secret_enc") else ""
+    try:
+        r = await h.get(f"{_base(c)}/models", headers={"Authorization": f"Bearer {key}"} if key else {})
+        r.raise_for_status()
+        found = [{"id": m["id"], "name": m["id"], "group": c.get("label") or "Custom", "context": ctx}
+                 for m in r.json().get("data", []) if "embed" not in m["id"].lower()]
+    except Exception:
+        if manual:
+            return manual
+        raise
+    seen = {m["id"] for m in manual}
+    return manual + [m for m in found if m["id"] not in seen]
+
+
 def context_window(c: dict, model: str) -> int:
     for m in (_model_cache.get(c["id"]) or (0, []))[1]:
         if m["id"] == model:
             return m["context"]
+    if c["kind"] in ("custom", "bedrock"):
+        return int(meta_of(c).get("context") or CUSTOM_CONTEXT)
     return FALLBACK_CONTEXT
 
 
@@ -188,7 +239,11 @@ async def complete(c: dict, model: str, system: str, messages: list[dict], tools
         return await _anthropic(c, model, system, messages, tools, max_tokens, hooks)
     tools = [t for t in tools if "input_schema" in t]  # server tools (web search) are Anthropic-only
     if api == "chat":
+        if c["kind"] == "custom":  # leave room for the prompt in a small local context window
+            max_tokens = max(512, min(max_tokens, context_window(c, model) // 4))
         return await _chat(c, model, system, messages, tools, max_tokens, hooks)
+    if api == "bedrock":
+        return await _bedrock(c, model, system, messages, tools, max_tokens, hooks)
     return await _responses(c, model, system, messages, tools, hooks)
 
 
@@ -290,7 +345,8 @@ async def _chat(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
     if tools:
         body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                                                            "parameters": t["input_schema"]}} for t in tools]
-    headers = {"Authorization": f"Bearer {decrypt(c['secret_enc'])}"}
+    key = decrypt(c["secret_enc"]) if c.get("secret_enc") else ""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     if c["kind"] == "openrouter":
         headers.update({"X-Title": "Tether", "HTTP-Referer": "https://github.com/dalt0n0/tether"})
     text, calls, finish, usage = "", {}, None, {}
@@ -328,6 +384,150 @@ async def _chat(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
                         "input": args if isinstance(args, dict) else {"value": args}})
     stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
     return Reply(content, stop, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+
+
+# ------------------------------------------------------------------ AWS Bedrock ----
+def sigv4_headers(method: str, url: str, body: bytes, region: str, service: str, access_key: str, secret_key: str,
+                  session_token: str = "", now: datetime | None = None) -> dict:
+    """AWS Signature Version 4 for one request. `url` must already be percent-encoded as it will be sent."""
+    now = now or datetime.now(timezone.utc)
+    amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    u = urlsplit(url)
+    # Every service but S3 signs the path encoded twice: the request has %3A, the canonical form %253A.
+    canonical_uri = quote(u.path or "/", safe="/-_.~")
+    pairs = sorted(parse_qs(u.query, keep_blank_values=True).items())
+    canonical_query = "&".join(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}" for k, vs in pairs for v in sorted(vs))
+    signed = {"host": u.netloc, "x-amz-date": amz_date}
+    if session_token:
+        signed["x-amz-security-token"] = session_token
+    names = sorted(signed)
+    canonical = "\n".join([method, canonical_uri, canonical_query, "".join(f"{k}:{signed[k]}\n" for k in names),
+                           ";".join(names), hashlib.sha256(body).hexdigest()])
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    k = ("AWS4" + secret_key).encode()
+    for part in (day, region, service, "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    out = {"x-amz-date": amz_date, "Authorization": f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+                                                   f"SignedHeaders={';'.join(names)}, Signature={sig}"}
+    if session_token:
+        out["x-amz-security-token"] = session_token
+    return out
+
+
+def _bedrock_auth(c: dict, method: str, url: str, body: bytes) -> dict:
+    s = json.loads(decrypt(c["secret_enc"]) or "{}")
+    if s.get("auth") == "api_key":
+        return {"Authorization": f"Bearer {s['api_key']}"}
+    return sigv4_headers(method, url, body, meta_of(c).get("region") or "us-east-1", "bedrock",
+                         s.get("access_key_id", ""), s.get("secret_access_key", ""), s.get("session_token", ""))
+
+
+def _bedrock_url(c: dict, path: str, control: bool = False) -> str:
+    region = meta_of(c).get("region") or "us-east-1"
+    if not control and c.get("base_url"):  # a VPC endpoint for bedrock-runtime
+        return _base(c) + path
+    return f"https://{'bedrock' if control else 'bedrock-runtime'}.{region}.amazonaws.com{path}"
+
+
+def _bedrock_context(c: dict, model_id: str) -> int:
+    m = model_id.lower()
+    if "anthropic" in m:
+        return 200_000
+    if "amazon.nova" in m:
+        return 300_000
+    return int(meta_of(c).get("context") or CUSTOM_CONTEXT)
+
+
+async def _bedrock_models(h: httpx.AsyncClient, c: dict) -> list[dict]:
+    manual = [{**m, "context": _bedrock_context(c, m["id"])} for m in _manual_models(c, "AWS Bedrock", 0)]
+    try:
+        out: list[dict] = []
+        url = _bedrock_url(c, "/inference-profiles?maxResults=1000&typeEquals=SYSTEM_DEFINED", control=True)
+        r = await h.get(url, headers=_bedrock_auth(c, "GET", url, b""))
+        r.raise_for_status()
+        for p in r.json().get("inferenceProfileSummaries", []):
+            if p.get("status", "ACTIVE") == "ACTIVE":
+                out.append({"id": p["inferenceProfileId"], "name": p.get("inferenceProfileName") or p["inferenceProfileId"],
+                            "group": "Inference profiles", "context": _bedrock_context(c, p["inferenceProfileId"])})
+        url = _bedrock_url(c, "/foundation-models?byOutputModality=TEXT", control=True)
+        r = await h.get(url, headers=_bedrock_auth(c, "GET", url, b""))
+        r.raise_for_status()
+        for m in r.json().get("modelSummaries", []):
+            if "ON_DEMAND" in (m.get("inferenceTypesSupported") or []):
+                out.append({"id": m["modelId"], "name": m.get("modelName") or m["modelId"],
+                            "group": m.get("providerName") or "Bedrock", "context": _bedrock_context(c, m["modelId"])})
+    except Exception:
+        if manual:
+            return manual
+        raise
+    seen = {m["id"] for m in manual}
+    return manual + [m for m in out if m["id"] not in seen]
+
+
+def _to_converse(messages: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for m in messages:
+        blocks = m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": str(m["content"])}]
+        content: list[dict] = []
+        for b in blocks:
+            t = b.get("type")
+            if t == "text" and b.get("text"):
+                content.append({"text": b["text"]})
+            elif t == "tool_use":
+                content.append({"toolUse": {"toolUseId": b["id"], "name": b["name"], "input": b.get("input") or {}}})
+            elif t == "tool_result":
+                content.append({"toolResult": {"toolUseId": b["tool_use_id"], "content": [{"text": _result_text(b) or "(no output)"}],
+                                               "status": "error" if b.get("is_error") else "success"}})
+        if not content:
+            content = [{"text": "(empty)"}]  # Bedrock rejects empty messages
+        if out and out[-1]["role"] == m["role"]:
+            out[-1]["content"].extend(content)  # Converse needs strictly alternating roles
+        else:
+            out.append({"role": m["role"], "content": content})
+    return out
+
+
+async def _bedrock(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
+    body: dict[str, Any] = {"messages": _to_converse(messages), "system": [{"text": system}],
+                            "inferenceConfig": {"maxTokens": max_tokens}}
+    if tools:
+        body["toolConfig"] = {"tools": [{"toolSpec": {"name": t["name"], "description": t.get("description") or t["name"],
+                                                      "inputSchema": {"json": t["input_schema"]}}} for t in tools]}
+    url = _bedrock_url(c, f"/model/{quote(model, safe='')}/converse")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30)) as h:
+        for attempt in range(2):
+            raw = json.dumps(body).encode()
+            r = await h.post(url, content=raw, headers={"content-type": "application/json",
+                                                        **_bedrock_auth(c, "POST", url, raw)})
+            if r.status_code == 400 and attempt == 0 and "token" in r.text.lower() and max_tokens > 4096:
+                body["inferenceConfig"]["maxTokens"] = 4096  # older models cap output well below our default
+                continue
+            break
+        if r.status_code >= 400:
+            try:
+                msg = r.json().get("message") or r.text
+            except Exception:
+                msg = r.text
+            raise ProviderError(f"AWS Bedrock returned {r.status_code}: {str(msg)[:600]}")
+        data = r.json()
+    content: list[dict] = []
+    text = ""
+    for b in (data.get("output") or {}).get("message", {}).get("content", []):
+        if "text" in b:
+            text += b["text"]
+            content.append({"type": "text", "text": b["text"]})
+        elif "toolUse" in b:
+            tu = b["toolUse"]
+            hooks.tool_pending(tu["name"])
+            content.append({"type": "tool_use", "id": tu["toolUseId"], "name": tu["name"], "input": tu.get("input") or {}})
+    if text:
+        hooks.text(text)  # Converse answers in one piece; ConverseStream's binary event stream isn't used
+    stop = data.get("stopReason")
+    stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else ("max_tokens" if stop == "max_tokens" else "end_turn")
+    u = data.get("usage") or {}
+    return Reply(content, stop, int(u.get("inputTokens") or 0), int(u.get("outputTokens") or 0))
 
 
 def _to_responses(messages: list[dict]) -> list[dict]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -498,7 +499,8 @@ class ProviderPolicyIn(BaseModel):
 def provider_policy(user=Admin):
     return {**providers.policy(),
             "kinds": [{"kind": k, "label": v["label"], "personal_only": bool(v.get("personal_only")),
-                       "web_search": bool(v.get("web_search"))} for k, v in providers.KINDS.items()]}
+                       "shared_only": bool(v.get("shared_only")), "web_search": bool(v.get("web_search"))}
+                      for k, v in providers.KINDS.items()]}
 
 
 @app.put("/api/admin/providers")
@@ -518,8 +520,15 @@ class ConnectionIn(BaseModel):
     scope: str = "personal"  # shared | personal
     kind: str = "hatz"
     label: str = ""
-    api_key: str = ""   # write-only; blank keeps the stored key
+    api_key: str = ""   # write-only; blank keeps the stored key (for Bedrock: a Bedrock API key)
     base_url: str = ""  # shared connections only (admins), e.g. a Hatz region or an OpenAI-compatible proxy
+    # Local / custom and AWS Bedrock
+    models: list[str] = []      # model names typed in, for servers that can't list theirs
+    context_window: int = 0     # tokens; 0 = the default for the kind
+    region: str = ""            # Bedrock
+    aws_access_key_id: str = ""  # Bedrock, write-only; blank keeps the stored keys
+    aws_secret_access_key: str = ""
+    aws_session_token: str = ""
 
 
 def _connection_for(cid: int, user: dict) -> dict:
@@ -533,11 +542,48 @@ def _connection_for(cid: int, user: dict) -> dict:
     return c
 
 
-def _check_base_url(url: str) -> str:
+def _check_base_url(url: str, kind: str = "") -> str:
     url = url.strip().rstrip("/")
+    if kind == "custom":  # a model server on your network: plain http is normal there (admins only)
+        if not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "Enter the server's address, e.g. http://ollama.lan:11434/v1")
+        return url
     if url and not url.startswith("https://") and not settings.allow_insecure_agent:
         raise HTTPException(400, "The base URL must be https://")
     return url
+
+
+_REGION = re.compile(r"^[a-z]{2}(-gov)?-[a-z]+-\d$")
+
+
+def _provider_fields(body: ConnectionIn, kind: str, old: dict | None) -> tuple[str | None, str]:
+    """(secret_enc, meta) for a new or changed connection. Blank secret fields keep what is stored."""
+    meta = providers.meta_of(old) if old else {}
+    secret = old["secret_enc"] if old else None
+    spec = providers.KINDS[kind]
+    if kind in ("custom", "bedrock"):
+        meta["models"] = [m.strip() for m in body.models if m.strip()][:200]
+        meta["context"] = max(0, min(int(body.context_window or 0), 10_000_000))
+    if kind == "bedrock":
+        region = body.region.strip() or meta.get("region", "")
+        if not _REGION.match(region):
+            raise HTTPException(400, "Enter the AWS region, e.g. us-east-1")
+        meta["region"] = region
+        if body.api_key.strip():
+            secret = encrypt(json.dumps({"auth": "api_key", "api_key": body.api_key.strip()}))
+        elif body.aws_access_key_id.strip() or body.aws_secret_access_key.strip():
+            if not (body.aws_access_key_id.strip() and body.aws_secret_access_key.strip()):
+                raise HTTPException(400, "Enter both the access key ID and the secret access key")
+            secret = encrypt(json.dumps({"auth": "keys", "access_key_id": body.aws_access_key_id.strip(),
+                                         "secret_access_key": body.aws_secret_access_key.strip(),
+                                         "session_token": body.aws_session_token.strip()}))
+        if not secret:
+            raise HTTPException(400, "Enter a Bedrock API key, or an access key ID and secret access key")
+    elif body.api_key.strip() and spec["key"]:
+        secret = encrypt(body.api_key.strip())
+    elif spec["key"] is True and not secret:
+        raise HTTPException(400, "Enter the API key")
+    return secret, json.dumps(meta)
 
 
 @app.get("/api/providers/connections")
@@ -562,19 +608,19 @@ def add_connection(body: ConnectionIn, user=User):
             raise HTTPException(403)
         if kind.get("personal_only"):
             raise HTTPException(400, f"{kind['label']} belongs to one person; it can only be a personal connection.")
-        owner, base = None, _check_base_url(body.base_url)
+        owner, base = None, _check_base_url(body.base_url, body.kind)
     else:
+        if kind.get("shared_only"):
+            raise HTTPException(400, f"Only an admin can add {kind['label']} connections.")
         if pol["mode"] != "personal":
             raise HTTPException(400, "This server uses shared model connections set by an admin.")
         if body.kind not in pol["allowed"]:
             raise HTTPException(400, f"{kind['label']} isn't allowed on this server.")
         owner, base = user["id"], ""
-    if kind["key"] and not body.api_key.strip():
-        raise HTTPException(400, "Enter the API key")
+    secret, meta = _provider_fields(body, body.kind, None)
     cid = db.ex("INSERT INTO provider_connections(owner_id,kind,label,secret_enc,base_url,meta,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?)", (owner, body.kind, body.label.strip()[:60] or kind["label"],
-                                            encrypt(body.api_key.strip()) if kind["key"] else None, base or None,
-                                            "{}", db.now(), db.now()))
+                                            secret, base or None, meta, db.now(), db.now()))
     if owner is None:
         _audit_admin(user, f"added shared connection {kind['label']}")
     return providers.conn_out(db.one("SELECT * FROM provider_connections WHERE id=?", (cid,)))
@@ -583,10 +629,13 @@ def add_connection(body: ConnectionIn, user=User):
 @app.put("/api/providers/connections/{cid}")
 def update_connection(cid: int, body: ConnectionIn, user=User):
     c = _connection_for(cid, user)
-    base = _check_base_url(body.base_url) if c["owner_id"] is None else c["base_url"]
-    secret = encrypt(body.api_key.strip()) if body.api_key.strip() and providers.KINDS[c["kind"]]["key"] else c["secret_enc"]
-    db.ex("UPDATE provider_connections SET label=?, secret_enc=?, base_url=?, updated_at=? WHERE id=?",
-          (body.label.strip()[:60] or c["label"], secret, base or None, db.now(), cid))
+    base = _check_base_url(body.base_url, c["kind"]) if c["owner_id"] is None else c["base_url"]
+    if c["kind"] == "chatgpt":
+        secret, meta = c["secret_enc"], c["meta"]
+    else:
+        secret, meta = _provider_fields(body, c["kind"], c)
+    db.ex("UPDATE provider_connections SET label=?, secret_enc=?, base_url=?, meta=?, updated_at=? WHERE id=?",
+          (body.label.strip()[:60] or c["label"], secret, base or None, meta, db.now(), cid))
     providers.forget(cid)
     if c["owner_id"] is None:
         _audit_admin(user, f"changed shared connection {c['label']}")

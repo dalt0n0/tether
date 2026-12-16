@@ -1,7 +1,7 @@
 # Tether
 
 A self-hosted web app for running an AI operations agent on the model provider of your choice (**Hatz AI,
-the Anthropic API, the OpenAI API, OpenRouter, or a ChatGPT Plus/Pro plan**): agentic troubleshooting with
+the Anthropic API, the OpenAI API, OpenRouter, a ChatGPT Plus/Pro plan, AWS Bedrock, or a local model server such as Ollama or vLLM**): agentic troubleshooting with
 approval modes, MCP tools (with OAuth), charts, an admin panel with an audit log and usage per person,
 multiple users with roles and Entra ID sign-in, and **ephemeral, encrypted connect-back PowerShell sessions**
 to servers outside your network.
@@ -12,7 +12,7 @@ Engineer's browser ──HTTPS──┐                        ┌── Server:
               your reverse proxy (Traefik, nginx...: TLS, public name, rate limits)
                             │  HTTPS with a pinned certificate (BACKEND_TLS=1) or HTTP on a trusted network
                             ▼
-                    Tether (FastAPI + React, port 8000) ──► model provider (Hatz, Anthropic, OpenAI, OpenRouter, ChatGPT)
+                    Tether (FastAPI + React, port 8000) ──► model provider (Hatz, Anthropic, OpenAI, OpenRouter, ChatGPT, Bedrock, local)
                       agent loop · approvals · audit (SQLite) · MCP (stdio / HTTP + OAuth) · users
 ```
 
@@ -332,9 +332,16 @@ An admin chooses, under **Admin > Model providers**, who supplies the models:
 | OpenAI API | Chat Completions; models from `/v1/models` (chat models only) | |
 | OpenRouter | Chat Completions at `openrouter.ai/api/v1` | Only models that support tool calls are listed. |
 | ChatGPT plan | Responses API, signed in with OpenAI's *Sign in with ChatGPT* | Personal only. Needs Plus or Pro; usage counts against the person's plan. |
+| Local / custom | Chat Completions at the address you enter (Ollama, vLLM, LM Studio, LiteLLM, llama.cpp, a gateway); models from its `/models`, or typed in | Shared only. `http://` and private addresses allowed; key optional. Set the context window to match the server. The model must support tool calls. |
+| AWS Bedrock | Converse API at `bedrock-runtime.<region>.amazonaws.com`; models from `ListInferenceProfiles` and `ListFoundationModels`, or typed in | Shared only. A Bedrock API key, or an IAM access key (SigV4) allowed `bedrock:InvokeModel`, `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles`. Replies arrive whole, not streamed. |
 
 Shared connections can also take a base URL (a different region, or an OpenAI-compatible gateway); it must be
 `https://`. Personal connections always use the provider's own address.
+
+**Local and Bedrock connections are admin-only.** They reach servers on your network or your AWS account, so only
+an admin adds them, as shared connections; they aren't offered when each person brings their own. Tether's server
+makes the requests, so a local model's address must be reachable from the Tether container: inside Docker,
+`localhost` is the container itself, so use the model server's LAN name or IP.
 
 **Signing in with a ChatGPT plan.** OpenAI only lets this sign-in return to `http://127.0.0.1:1455` on the
 person's own computer, so: add a *ChatGPT plan* connection, click *Continue with ChatGPT*, approve Tether at
