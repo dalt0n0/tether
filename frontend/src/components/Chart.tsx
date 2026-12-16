@@ -3,7 +3,7 @@ import {
   RadialBar, RadialBarChart, PolarAngleAxis, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 
-export const PALETTE = ["#6366f1", "#22c55e", "#f59e0b", "#06b6d4", "#ec4899", "#a855f7", "#ef4444", "#84cc16", "#14b8a6", "#f97316"];
+export const PALETTE = ["#4fb8a0", "#7fb2e0", "#e0a23a", "#b9a3e6", "#e5534b", "#9fb1bc", "#d98e6f", "#79c7d9"];
 
 export interface ChartSpec {
   type: "bar" | "hbar" | "line" | "area" | "pie" | "gauge" | "table";
@@ -16,7 +16,7 @@ export interface ChartSpec {
   stacked?: boolean;
 }
 
-const tooltipStyle = { background: "#151a26", border: "1px solid #2a3142", borderRadius: 8, color: "#e5e7eb" };
+const tooltipStyle = { background: "#1c242b", border: "1px solid #2e3942", borderRadius: 4, color: "#e6edf1", fontSize: 12.5 };
 
 function inferKeys(spec: ChartSpec) {
   const row = spec.data?.[0] || {};
@@ -27,7 +27,7 @@ function inferKeys(spec: ChartSpec) {
 }
 
 function gaugeColor(pct: number) {
-  return pct >= 90 ? "#ef4444" : pct >= 75 ? "#f59e0b" : "#22c55e";
+  return pct >= 90 ? "#e5534b" : pct >= 75 ? "#e0a23a" : "#4fb8a0";
 }
 
 export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?: number }) {
@@ -66,7 +66,7 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
               <ResponsiveContainer width="100%" height={150}>
                 <RadialBarChart innerRadius="72%" outerRadius="100%" startAngle={210} endAngle={-30} data={[{ v: pct }]}>
                   <PolarAngleAxis type="number" domain={[0, 100]} tick={false} />
-                  <RadialBar dataKey="v" cornerRadius={8} background={{ fill: "#232a3a" }} fill={gaugeColor(pct)} />
+                  <RadialBar dataKey="v" cornerRadius={2} background={{ fill: "#222b32" }} fill={gaugeColor(pct)} />
                 </RadialBarChart>
               </ResponsiveContainer>
               <div className="gauge-val">{fmt(value)}</div>
@@ -91,16 +91,16 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
   } else {
     const horizontal = spec.type === "hbar" || (spec.type === "bar" && spec.data.length > 8);
     const common = { data: spec.data, margin: { top: 8, right: 16, left: 4, bottom: 4 } };
-    const grid = <CartesianGrid stroke="#232a3a" vertical={false} />;
-    const tip = <Tooltip contentStyle={tooltipStyle} formatter={fmt} cursor={{ fill: "#ffffff08" }} />;
+    const grid = <CartesianGrid stroke="#222b32" vertical={false} />;
+    const tip = <Tooltip contentStyle={tooltipStyle} formatter={fmt} cursor={{ fill: "#ffffff06" }} />;
     const legend = ys.length > 1 ? <Legend /> : null;
     if (spec.type === "line") {
       body = (
         <ResponsiveContainer width="100%" height={height}>
           <LineChart {...common}>
             {grid}
-            <XAxis dataKey={x} stroke="#8b93a7" fontSize={12} />
-            <YAxis stroke="#8b93a7" fontSize={12} tickFormatter={fmt} />
+            <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
+            <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
             {tip}
             {legend}
             {ys.map((k, i) => <Line key={k} type="monotone" dataKey={k} stroke={PALETTE[i % PALETTE.length]} strokeWidth={2} dot={false} />)}
@@ -112,8 +112,8 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
         <ResponsiveContainer width="100%" height={height}>
           <AreaChart {...common}>
             {grid}
-            <XAxis dataKey={x} stroke="#8b93a7" fontSize={12} />
-            <YAxis stroke="#8b93a7" fontSize={12} tickFormatter={fmt} />
+            <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
+            <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
             {tip}
             {legend}
             {ys.map((k, i) => (
@@ -131,13 +131,13 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
             {grid}
             {horizontal ? (
               <>
-                <XAxis type="number" stroke="#8b93a7" fontSize={12} tickFormatter={fmt} />
-                <YAxis type="category" dataKey={x} stroke="#8b93a7" fontSize={12} width={150} />
+                <XAxis type="number" stroke="#85939d" fontSize={12} tickFormatter={fmt} />
+                <YAxis type="category" dataKey={x} stroke="#85939d" fontSize={12} width={150} />
               </>
             ) : (
               <>
-                <XAxis dataKey={x} stroke="#8b93a7" fontSize={12} />
-                <YAxis stroke="#8b93a7" fontSize={12} tickFormatter={fmt} />
+                <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
+                <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
               </>
             )}
             {tip}

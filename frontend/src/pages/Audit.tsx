@@ -66,7 +66,7 @@ export default function Audit() {
                     <td colSpan={9}>
                       <pre className="code">{r.command}</pre>
                       <pre className="output">{r.output}</pre>
-                      {r.conversation_id && <Link to={`/chat/${r.conversation_id}`}>Open conversation →</Link>}
+                      {r.conversation_id && <Link to={`/chat/${r.conversation_id}`}>Open conversation</Link>}
                     </td>
                   </tr>
                 )}

@@ -117,7 +117,7 @@ export default function McpPage({ scope = "shared", embedded = false }: { scope?
         return (
           <div key={s.id} className="card">
             <div className="row gap wrap">
-              <span className={"status-dot" + (s.status === "ready" ? " on" : s.status === "error" ? " bad" : s.status === "needs_auth" ? " busy" : "")} />
+              <span className={"status-dot" + (s.status === "ready" ? " on" : s.status === "error" ? " bad" : s.status === "needs_auth" ? " wait" : "")} />
               <b>{s.name}</b>
               <span className="pill">{s.transport}</span>
               {s.auth_type === "oauth" && <span className="pill blue">OAuth{s.oauth?.signed_in ? " · signed in" : ""}</span>}

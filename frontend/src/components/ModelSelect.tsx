@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import Icon from "./Icon";
 
 export interface ModelInfo {
   id: string;
@@ -85,8 +86,8 @@ export default function ModelSelect({ value, connectionId, onChange }: {
   return (
     <div className="dropdown" ref={ref}>
       <button className="btn select" onClick={() => setOpen(!open)} title={active ? `Model, via ${active.label}` : "Model"}>
-        <span className="dot" /> {current?.name || value}
-        {multi && active && <span className="muted small"> · {active.label}</span>} <span className="muted">▾</span>
+        {current?.name || value}
+        {multi && active && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
       </button>
       {open && (
         <div className="menu wide">

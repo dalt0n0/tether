@@ -91,7 +91,7 @@ export default function Sessions() {
             <ol className="small">
               <li>On the server, open <b>PowerShell as administrator</b>.</li>
               <li>Paste and run this command. It works once and expires in{" "}
-                <b className={join.expires_at - srvNow < 60 ? "danger-text" : ""}>{join.expires_at > srvNow ? fmtDur(join.expires_at - srvNow) : "expired"}</b>.</li>
+                <b className={"tnum " + (join.expires_at - srvNow < 60 ? "danger-text" : "")}>{join.expires_at > srvNow ? fmtDur(join.expires_at - srvNow) : "expired"}</b>.</li>
               <li>Keep the window open while you work. The session ends after {join.idle_minutes} minutes without commands, after {join.max_hours} hours at most, when the window is closed, or on Ctrl+C.</li>
             </ol>
             <div className="cmdbox">
@@ -100,7 +100,7 @@ export default function Sessions() {
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
-            {justJoined ? <div className="ok small">✓ {justJoined} connected.</div> : join.expires_at > srvNow && <div className="muted small">Waiting for the server to connect…</div>}
+            {justJoined ? <div className="ok small">{justJoined} connected.</div> : join.expires_at > srvNow && <div className="muted small">Waiting for the server to connect…</div>}
           </div>
         )}
       </div>}
@@ -112,16 +112,16 @@ export default function Sessions() {
           const idleLeft = s.idle_closes_at - srvNow;
           return (
             <div key={s.host_id} className="card session">
-              <div className="row gap">
-                <span className={"status-dot " + (s.busy ? "busy" : "on")} />
+              <div className="top">
+                <span className={"seg-line" + (s.busy ? " busy" : "")} />
                 <b>{s.name}</b>
                 {s.info.Elevated === true || s.info.Elevated === "True" ? <span className="pill green">admin</span> : <span className="pill warn">not elevated</span>}
-                {s.busy && <span className="pill blue">running</span>}
+                {s.busy && <span className="pill green pulse">running</span>}
               </div>
               <div className="muted small">{s.info.OS} · {s.info.User}</div>
               <div className="muted small">From {s.peer} · started by {s.started_by} · {fmtDur(srvNow - s.connected_at)} ago</div>
               <div className="small">
-                Closes when idle in <b className={idleLeft < 300 ? "danger-text" : ""}>{s.busy ? "—" : fmtDur(idleLeft)}</b>
+                Closes when idle in <b className={"tnum " + (idleLeft < 300 ? "danger-text" : "")}>{s.busy ? "running now" : fmtDur(idleLeft)}</b>
                 <span className="muted"> (hard limit {fmtDur(s.max_closes_at - srvNow)})</span>
               </div>
               {can("operator") && <div className="row gap">

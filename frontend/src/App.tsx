@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useNavigate } from "react-router-dom";
-import { api } from "./api";
+import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { api, fmtDur } from "./api";
+import Icon, { Mark } from "./components/Icon";
 import Login from "./pages/Login";
 import Chat from "./pages/Chat";
 import Sessions from "./pages/Sessions";
@@ -15,17 +16,46 @@ import ChangePassword from "./components/ChangePassword";
 import { MeContext } from "./me";
 
 const NAV = [
-  ["/chat", "Chat", "M4 5h16v11H8l-4 4z"],
-  ["/dashboard", "Dashboard", "M4 20V10m6 10V4m6 16v-7m4 7H2"],
-  ["/sessions", "Sessions", "M3 5h18v6H3zM3 13h18v6H3zM7 8h.01M7 16h.01"],
-  ["/workflows", "Workflows", "M5 4h6v6H5zM13 14h6v6h-6zM8 10v4a2 2 0 0 0 2 2h3"],
-  ["/settings", "Settings", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 12h2m12 0h2M12 4v2m0 12v2"],
-  ["/admin", "Admin", "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4"],
+  ["/chat", "Chat", "chat"],
+  ["/sessions", "Sessions", "sessions"],
+  ["/dashboard", "Dashboard", "dashboard"],
+  ["/workflows", "Workflows", "workflows"],
+  ["/settings", "Settings", "settings"],
+  ["/admin", "Admin", "admin"],
 ] as const;
+
+/** Your live connect-back sessions, drawn as short energized line segments. */
+function LiveSessions() {
+  const [rows, setRows] = useState<any[]>([]);
+  const [now, setNow] = useState(Date.now() / 1000);
+  useEffect(() => {
+    const load = () => api<any[]>("/api/sessions").then(setRows).catch(() => {});
+    load();
+    const a = setInterval(load, 5000), b = setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => { clearInterval(a); clearInterval(b); };
+  }, []);
+  const skew = rows[0]?.now ? rows[0].now - Date.now() / 1000 : 0;
+  return (
+    <div className="nav-live">
+      <div className="label">Live sessions</div>
+      {!rows.length && <div className="none">None open</div>}
+      {rows.map((s) => (
+        <NavLink key={s.host_id} to={`/console/${s.host_id}`} className="live-seg" title={`${s.name}: open console`}>
+          <span className={"seg-line" + (s.busy ? " busy" : "")} />
+          <span className="nowrap" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{s.name}</span>
+          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? fmtDur(s.idle_closes_at - now - skew) : ""}</span>
+        </NavLink>
+      ))}
+    </div>
+  );
+}
 
 export default function App() {
   const [me, setMe] = useState<any>(undefined);
+  const [navOpen, setNavOpen] = useState(false);
   const nav = useNavigate();
+  const loc = useLocation();
+  useEffect(() => setNavOpen(false), [loc.pathname]);
 
   const load = () => api("/api/me").then(setMe).catch(() => setMe(null));
   useEffect(() => {
@@ -41,7 +71,7 @@ export default function App() {
     return (
       <div className="center">
         <div className="card login">
-          <div className="brand big"><span className="logo">T</span> Choose your password</div>
+          <div className="brand big"><Mark size={26} /> Choose your password</div>
           <div className="muted small">You signed in with a one-time password. Pick your own to continue.</div>
           <ChangePassword onDone={load} />
         </div>
@@ -51,7 +81,7 @@ export default function App() {
     return (
       <div className="center">
         <div className="card login">
-          <div className="brand big"><span className="logo">T</span> Set up two-factor sign-in</div>
+          <div className="brand big"><Mark size={26} /> Set up two-factor sign-in</div>
           <div className="muted small">This server requires an authenticator app for every account.</div>
           <MfaSetup onDone={load} />
         </div>
@@ -62,38 +92,43 @@ export default function App() {
   return (
     <MeContext.Provider value={me}>
     <div className="shell">
-      <aside className="nav">
+      <header className="topbar">
+        <button className="btn ghost small" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><Icon name="menu" size={18} /></button>
+        <Mark size={20} /> <b>Tether</b>
+      </header>
+      {navOpen && <div className="nav-scrim" onClick={() => setNavOpen(false)} />}
+      <aside className={"nav" + (navOpen ? " open" : "")}>
         <div className="brand">
-          <span className="logo">T</span> Tether
+          <Mark /> Tether
         </div>
-        {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, d]) => (
+        {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, icon]) => (
           <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d={d} />
-            </svg>
+            <Icon name={icon} size={17} />
             {label}
           </NavLink>
         ))}
+        {me.role !== "viewer" && <LiveSessions />}
         <div className="nav-foot">
-          <div className="kbd-hint">
-            <kbd>Ctrl</kbd> <kbd>K</kbd> command bar
-          </div>
           {!me.has_provider && (
-            <NavLink to={me.provider_mode === "personal" ? "/settings" : isAdmin ? "/admin/providers" : "/settings"} className="warn small">
+            <NavLink to={me.provider_mode === "personal" ? "/settings" : isAdmin ? "/admin/providers" : "/settings"} className="nav-warn">
+              <Icon name="warn" size={15} />
               {me.provider_mode === "personal" ? "Add your model provider" : isAdmin ? "Add a model provider" : "No model provider yet"}
             </NavLink>
           )}
-          <div className="muted small">{me.display_name || me.username} · {me.role}</div>
-          <button
-            className="btn ghost small"
-            onClick={async () => {
-              await api("/api/logout", { method: "POST" });
-              setMe(null);
-              nav("/");
-            }}
-          >
-            Sign out
-          </button>
+          <div className="kbd-hint"><kbd>Ctrl</kbd><kbd>K</kbd> <span>command bar</span></div>
+          <div className="me-row">
+            <div style={{ minWidth: 0 }}><b>{me.display_name || me.username}</b><br /><span>{me.role}</span></div>
+            <button
+              className="btn ghost small" title="Sign out" aria-label="Sign out"
+              onClick={async () => {
+                await api("/api/logout", { method: "POST" });
+                setMe(null);
+                nav("/");
+              }}
+            >
+              <Icon name="signout" size={15} />
+            </button>
+          </div>
         </div>
       </aside>
       <main className="main">
