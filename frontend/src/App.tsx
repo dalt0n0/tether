@@ -1,35 +1,61 @@
 import { useEffect, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useNavigate } from "react-router-dom";
-import { api } from "./api";
+import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { api, fmtDur } from "./api";
+import Icon, { Mark } from "./components/Icon";
 import Login from "./pages/Login";
 import Chat from "./pages/Chat";
 import Sessions from "./pages/Sessions";
 import Console from "./pages/Console";
 import Workflows from "./pages/Workflows";
-import McpPage from "./pages/Mcp";
-import Audit from "./pages/Audit";
+import Admin from "./pages/Admin";
 import Dashboard from "./pages/Dashboard";
 import SettingsPage from "./pages/Settings";
 import CommandPalette from "./components/CommandPalette";
 import MfaSetup from "./components/MfaSetup";
 import ChangePassword from "./components/ChangePassword";
-import Users from "./pages/Users";
 import { MeContext } from "./me";
 
 const NAV = [
-  ["/chat", "Chat", "M4 5h16v11H8l-4 4z"],
-  ["/dashboard", "Dashboard", "M4 20V10m6 10V4m6 16v-7m4 7H2"],
-  ["/sessions", "Sessions", "M3 5h18v6H3zM3 13h18v6H3zM7 8h.01M7 16h.01"],
-  ["/workflows", "Workflows", "M5 4h6v6H5zM13 14h6v6h-6zM8 10v4a2 2 0 0 0 2 2h3"],
-  ["/mcp", "MCP", "M8 3v4M16 3v4M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"],
-  ["/audit", "Audit log", "M6 3h9l4 4v14H6zM9 12h7M9 16h7M9 8h3"],
-  ["/users", "Users", "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM22 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8"],
-  ["/settings", "Settings", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM4 12h2m12 0h2M12 4v2m0 12v2"],
+  ["/chat", "Chat", "chat"],
+  ["/sessions", "Sessions", "sessions"],
+  ["/dashboard", "Dashboard", "dashboard"],
+  ["/workflows", "Workflows", "workflows"],
+  ["/settings", "Settings", "settings"],
+  ["/admin", "Admin", "admin"],
 ] as const;
+
+/** Your live connect-back sessions, drawn as short energized line segments. */
+function LiveSessions() {
+  const [rows, setRows] = useState<any[]>([]);
+  const [now, setNow] = useState(Date.now() / 1000);
+  useEffect(() => {
+    const load = () => api<any[]>("/api/sessions").then(setRows).catch(() => {});
+    load();
+    const a = setInterval(load, 5000), b = setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => { clearInterval(a); clearInterval(b); };
+  }, []);
+  const skew = rows[0]?.now ? rows[0].now - Date.now() / 1000 : 0;
+  return (
+    <div className="nav-live">
+      <div className="label">Live sessions</div>
+      {!rows.length && <div className="none">None open</div>}
+      {rows.map((s) => (
+        <NavLink key={s.host_id} to={`/console/${s.host_id}`} className="live-seg" title={`${s.name}: open console`}>
+          <span className={"seg-line" + (s.busy ? " busy" : "")} />
+          <span className="nowrap" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{s.name}</span>
+          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? fmtDur(s.idle_closes_at - now - skew) : ""}</span>
+        </NavLink>
+      ))}
+    </div>
+  );
+}
 
 export default function App() {
   const [me, setMe] = useState<any>(undefined);
+  const [navOpen, setNavOpen] = useState(false);
   const nav = useNavigate();
+  const loc = useLocation();
+  useEffect(() => setNavOpen(false), [loc.pathname]);
 
   const load = () => api("/api/me").then(setMe).catch(() => setMe(null));
   useEffect(() => {
@@ -45,7 +71,7 @@ export default function App() {
     return (
       <div className="center">
         <div className="card login">
-          <div className="brand big"><span className="logo">T</span> Choose your password</div>
+          <div className="brand big"><Mark size={26} /> Choose your password</div>
           <div className="muted small">You signed in with a one-time password. Pick your own to continue.</div>
           <ChangePassword onDone={load} />
         </div>
@@ -55,7 +81,7 @@ export default function App() {
     return (
       <div className="center">
         <div className="card login">
-          <div className="brand big"><span className="logo">T</span> Set up two-factor sign-in</div>
+          <div className="brand big"><Mark size={26} /> Set up two-factor sign-in</div>
           <div className="muted small">This server requires an authenticator app for every account.</div>
           <MfaSetup onDone={load} />
         </div>
@@ -66,34 +92,44 @@ export default function App() {
   return (
     <MeContext.Provider value={me}>
     <div className="shell">
-      <aside className="nav">
+      <header className="topbar">
+        <button className="btn ghost small" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><Icon name="menu" size={18} /></button>
+        <Mark size={20} /> <b>Tether</b>
+      </header>
+      {navOpen && <div className="nav-scrim" onClick={() => setNavOpen(false)} />}
+      <aside className={"nav" + (navOpen ? " open" : "")}>
         <div className="brand">
-          <span className="logo">T</span> Tether
+          <Mark /> Tether
         </div>
-        {NAV.filter(([to]) => to !== "/users" || isAdmin).map(([to, label, d]) => (
+        {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, icon]) => (
           <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d={d} />
-            </svg>
+            <Icon name={icon} size={17} />
             {label}
           </NavLink>
         ))}
+        {me.role !== "viewer" && <LiveSessions />}
         <div className="nav-foot">
-          <div className="kbd-hint">
-            <kbd>Ctrl</kbd> <kbd>K</kbd> command bar
+          {!me.has_provider && (
+            <NavLink to={me.provider_mode === "personal" ? "/settings" : isAdmin ? "/admin/providers" : "/settings"} className="nav-warn">
+              <Icon name="warn" size={15} />
+              {me.provider_mode === "personal" ? "Add your model provider" : isAdmin ? "Add a model provider" : "No model provider yet"}
+            </NavLink>
+          )}
+          <div className="kbd-hint"><kbd>Ctrl</kbd><kbd>K</kbd> <span>command bar</span></div>
+          <div className="me-row">
+            <div style={{ minWidth: 0 }}><b>{me.display_name || me.username}</b><br /><span>{me.role}</span></div>
+            <button
+              className="btn ghost small" title="Sign out" aria-label="Sign out"
+              onClick={async () => {
+                await api("/api/logout", { method: "POST" });
+                setMe(null);
+                nav("/");
+              }}
+            >
+              <Icon name="signout" size={15} />
+            </button>
           </div>
-          {!me.has_api_key && <div className="warn small">No Hatz API key set</div>}
-          <div className="muted small">{me.display_name || me.username} · {me.role}</div>
-          <button
-            className="btn ghost small"
-            onClick={async () => {
-              await api("/api/logout", { method: "POST" });
-              setMe(null);
-              nav("/");
-            }}
-          >
-            Sign out
-          </button>
+          {me.version && <div className="version" title="Tether version">Tether v{me.version}</div>}
         </div>
       </aside>
       <main className="main">
@@ -105,11 +141,13 @@ export default function App() {
           <Route path="/sessions" element={<Sessions />} />
           <Route path="/hosts" element={<Navigate to="/sessions" replace />} />
           <Route path="/console/:id" element={<Console />} />
-          <Route path="/workflows" element={<Workflows />} />
-          <Route path="/mcp" element={<McpPage />} />
-          <Route path="/audit" element={<Audit />} />
+          {me.workflows_enabled && <Route path="/workflows" element={<Workflows />} />}
           <Route path="/settings" element={<SettingsPage />} />
-          {isAdmin && <Route path="/users" element={<Users />} />}
+          {isAdmin && <Route path="/admin" element={<Navigate to="/admin/users" replace />} />}
+          {isAdmin && <Route path="/admin/:tab" element={<Admin />} />}
+          {isAdmin && <Route path="/users" element={<Navigate to="/admin/users" replace />} />}
+          {isAdmin && <Route path="/audit" element={<Navigate to="/admin/audit" replace />} />}
+          <Route path="/mcp" element={<Navigate to={isAdmin ? "/admin/mcp" : "/settings"} replace />} />
           <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>
       </main>

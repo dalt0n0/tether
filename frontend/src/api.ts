@@ -7,6 +7,9 @@ export class ApiError extends Error {
 }
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+  // Only this server's own API: a path built from data can never point the request elsewhere.
+  const route = path.split("?")[0];
+  if (!route.startsWith("/api/") || route.includes("..") || route.includes("//")) throw new ApiError(400, "Bad API path");
   const res = await fetch(path, {
     method: opts.method || (opts.body !== undefined ? "POST" : "GET"),
     headers: opts.body !== undefined ? { "Content-Type": "application/json" } : undefined,
@@ -81,6 +84,10 @@ export interface Conversation {
   mode: Mode;
   host_id: number | null;
   host_name?: string | null;
+  web_search?: number | boolean;
+  connection_id?: number | null;
+  owner?: string | null;
+  mine?: boolean;
   updated_at: number;
   running?: boolean;
 }

@@ -22,3 +22,4 @@ venv/
 *.tsbuildinfo
 *.tar.gz
 .DS_Store
+.impeccable/

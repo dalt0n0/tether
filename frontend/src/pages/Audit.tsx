@@ -14,7 +14,13 @@ export default function Audit() {
 
   const exportCsv = () => {
     const cols = ["ts", "username", "host", "tool", "risk", "decision", "ok", "duration_ms", "command"];
-    const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    // Commands and usernames come from the agent or from whoever tried to sign in. A cell starting with
+    // = + - @ (or a tab / carriage return before one) runs as a formula in Excel, so prefix it with '.
+    const esc = (v: any) => {
+      let s = String(v ?? "");
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const csv = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(c === "ts" ? new Date(r.ts * 1000).toISOString() : r[c])).join(","))].join("\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
@@ -66,7 +72,7 @@ export default function Audit() {
                     <td colSpan={9}>
                       <pre className="code">{r.command}</pre>
                       <pre className="output">{r.output}</pre>
-                      {r.conversation_id && <Link to={`/chat/${r.conversation_id}`}>Open conversation →</Link>}
+                      {r.conversation_id && <Link to={`/chat/${r.conversation_id}`}>Open conversation</Link>}
                     </td>
                   </tr>
                 )}

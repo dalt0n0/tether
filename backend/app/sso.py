@@ -1,10 +1,14 @@
 """Microsoft Entra ID single sign-on (OpenID Connect, authorization code flow with PKCE).
 
-- Single tenant only: the token's issuer and `tid` must match ENTRA_TENANT_ID.
+- Configured by an admin under Admin > Sign-in (stored in the database, secret encrypted). Older installs'
+  ENTRA_* environment variables are used until an admin saves the settings in the app.
+- Single tenant only: the token's issuer and `tid` must match the configured tenant ID.
 - The ID token comes straight from Entra's token endpoint over TLS and is still fully verified:
   RS256 signature against Entra's published keys, audience, issuer, expiry and the nonce.
 - `state` is single use, expires in 10 minutes and is bound to the browser that started the
-  sign-in by a separate cookie, so a sign-in link can't be replayed or planted in someone else's browser.
+  sign-in by an encrypted flow cookie (which also carries the nonce and PKCE verifier, so nothing is
+  stored server-side until the callback), so a sign-in link can't be replayed or planted in someone
+  else's browser.
 - Users are matched by their immutable Entra object id (`oid`). The first time, an existing Tether
   account whose username equals the Entra UPN is linked to that oid.
 - Roles come from Entra app roles (Tether.Admin / Tether.Operator / Tether.Viewer) and are synced at
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
 import time
 from urllib.parse import urlencode
@@ -22,7 +27,7 @@ import httpx
 import jwt
 
 from . import db
-from .security import hash_password
+from .security import decrypt, encrypt, hash_password
 from .settings import settings
 
 APP_ROLES = {"tether.admin": "admin", "tether.operator": "operator", "tether.viewer": "viewer"}
@@ -35,8 +40,56 @@ class SsoError(Exception):
     """Sign-in refused. The message is safe to show the user."""
 
 
+_GUID = __import__("re").compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def config() -> dict:
+    """Effective Entra settings: the admin's in-app settings, else the legacy environment variables."""
+    s = db.get_setting("entra")
+    if s is not None:
+        return {"enabled": bool(s.get("enabled")), "tenant_id": s.get("tenant_id") or "",
+                "client_id": s.get("client_id") or "", "client_secret": decrypt(s.get("client_secret_enc")) or "",
+                "password_login": s.get("password_login") or "all", "authority": settings.entra_authority,
+                "source": "app"}
+    on = bool(settings.entra_tenant_id and settings.entra_client_id and settings.entra_client_secret)
+    return {"enabled": on, "tenant_id": settings.entra_tenant_id, "client_id": settings.entra_client_id,
+            "client_secret": settings.entra_client_secret, "password_login": settings.password_login,
+            "authority": settings.entra_authority, "source": "env" if on else "none"}
+
+
+def save_config(body: dict) -> None:
+    """Validate and store the admin's settings. A blank secret keeps the stored one."""
+    cur = config()
+    tenant = (body.get("tenant_id") or "").strip()
+    client = (body.get("client_id") or "").strip()
+    secret = (body.get("client_secret") or "").strip() or cur["client_secret"]
+    pw = (body.get("password_login") or "all").strip().lower()
+    on = bool(body.get("enabled"))
+    if pw not in ("all", "admins"):
+        raise SsoError("Password sign-in must be 'all' or 'admins'.")
+    if tenant and not _GUID.match(tenant):
+        raise SsoError("The tenant ID is your directory's GUID (Entra > Overview), not a domain or 'common'.")
+    if client and not _GUID.match(client):
+        raise SsoError("The client ID is the app registration's Application (client) ID, a GUID.")
+    if on and not (tenant and client and secret):
+        raise SsoError("Fill in the tenant ID, client ID and client secret before turning sign-in on.")
+    db.set_setting("entra", {"enabled": on, "tenant_id": tenant, "client_id": client,
+                             "client_secret_enc": encrypt(secret) if secret else None, "password_login": pw})
+    reset_cache()
+
+
+def reset_cache() -> None:
+    global _meta, _meta_at, _jwks, _jwks_at
+    _meta, _meta_at, _jwks, _jwks_at = {}, 0.0, None, 0.0
+
+
 def enabled() -> bool:
-    return bool(settings.entra_tenant_id and settings.entra_client_id and settings.entra_client_secret)
+    c = config()
+    return bool(c["enabled"] and c["tenant_id"] and c["client_id"] and c["client_secret"])
+
+
+def password_login() -> str:
+    return config()["password_login"] if enabled() else "all"
 
 
 # ---- provider metadata (cached) -------------------------------------------------------
@@ -49,7 +102,8 @@ _jwks_at = 0.0
 async def _metadata() -> dict:
     global _meta, _meta_at
     if not _meta or time.time() - _meta_at > 3600:
-        url = f"{settings.entra_authority}/{settings.entra_tenant_id}/v2.0/.well-known/openid-configuration"
+        c = config()
+        url = f"{c['authority']}/{c['tenant_id']}/v2.0/.well-known/openid-configuration"
         async with httpx.AsyncClient(timeout=10) as c:
             r = await c.get(url)
             r.raise_for_status()
@@ -72,7 +126,12 @@ async def _signing_key(kid: str) -> jwt.PyJWK:
 
 
 # ---- sign-in flow ---------------------------------------------------------------------
-_pending: dict[str, dict] = {}  # state -> {binding, nonce, verifier, exp}
+# The flow's secrets (state, nonce, PKCE verifier, expiry) live in the browser's flow cookie, encrypted and
+# authenticated with the vault key, so starting a sign-in stores nothing here: anyone able to reach the
+# start URL can't fill up memory or crowd out real sign-ins. Only states already used are remembered,
+# until they expire, so a callback can't be replayed.
+_used: dict[str, float] = {}  # state -> expiry
+FLOW_SECONDS = 600
 
 
 def redirect_uri(public_url: str) -> str:
@@ -80,34 +139,46 @@ def redirect_uri(public_url: str) -> str:
 
 
 async def start(public_url: str) -> tuple[str, str]:
-    """Returns (authorize URL, browser-binding value for the flow cookie)."""
-    now = time.time()
-    for s in [s for s, v in _pending.items() if v["exp"] < now]:
-        _pending.pop(s, None)
-    if len(_pending) > 1000:
-        raise SsoError("Too many sign-ins in progress. Try again in a few minutes.")
-    state, nonce, verifier, binding = (secrets.token_urlsafe(32) for _ in range(4))
-    _pending[state] = {"binding": hashlib.sha256(binding.encode()).hexdigest(), "nonce": nonce,
-                       "verifier": verifier, "exp": now + 600}
+    """Returns (authorize URL, value for the flow cookie)."""
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    cookie = encrypt(json.dumps({"s": state, "n": nonce, "v": verifier, "e": time.time() + FLOW_SECONDS}))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    q = {"client_id": settings.entra_client_id, "response_type": "code", "response_mode": "query",
+    q = {"client_id": config()["client_id"], "response_type": "code", "response_mode": "query",
          "redirect_uri": redirect_uri(public_url), "scope": "openid profile email", "state": state,
          "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256"}
-    return (await _metadata())["authorization_endpoint"] + "?" + urlencode(q), binding
+    return (await _metadata())["authorization_endpoint"] + "?" + urlencode(q), cookie
 
 
-async def finish(public_url: str, code: str, state: str, binding: str | None) -> dict:
+def _spend(state: str, exp: float) -> None:
+    now = time.time()
+    for s in [s for s, e in _used.items() if e < now]:
+        _used.pop(s, None)
+    if len(_used) > 20000:  # keep it bounded; Entra's codes are single use anyway
+        for s in sorted(_used, key=_used.get)[:10000]:
+            _used.pop(s, None)
+    _used[state] = exp
+
+
+async def finish(public_url: str, code: str, state: str, cookie: str | None) -> dict:
     """Validates the callback and returns the Tether user row to sign in."""
-    flow = _pending.pop(state or "", None)  # single use, whatever happens next
-    if not flow or flow["exp"] < time.time():
-        raise SsoError("This sign-in link expired or was already used. Start again.")
-    if not binding or not secrets.compare_digest(flow["binding"], hashlib.sha256(binding.encode()).hexdigest()):
+    expired = SsoError("This sign-in link expired or was already used. Start again.")
+    if not state or state in _used:
+        raise expired
+    if not cookie:
         raise SsoError("This sign-in was started in a different browser. Start again.")
+    try:
+        flow = json.loads(decrypt(cookie) or "{}")
+    except Exception:  # noqa: BLE001 - tampered, or from before a SECRET_KEY change
+        raise SsoError("This sign-in was started in a different browser. Start again.")
+    if not secrets.compare_digest(str(flow.get("s", "")), state) or float(flow.get("e", 0)) < time.time():
+        raise expired
+    _spend(state, float(flow["e"]))  # single use, whatever happens next
+    flow = {"nonce": flow["n"], "verifier": flow["v"]}
     meta = await _metadata()
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.post(meta["token_endpoint"], data={
             "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri(public_url),
-            "client_id": settings.entra_client_id, "client_secret": settings.entra_client_secret,
+            "client_id": config()["client_id"], "client_secret": config()["client_secret"],
             "code_verifier": flow["verifier"], "scope": "openid profile email"})
     if r.status_code != 200:
         err = r.json().get("error_description", "") if r.headers.get("content-type", "").startswith("application/json") else ""
@@ -122,8 +193,9 @@ async def _verify_id_token(token: str, nonce: str, meta: dict) -> dict:
         if header.get("alg") != "RS256":
             raise SsoError("Unexpected token algorithm.")
         key = await _signing_key(header.get("kid", ""))
-        issuer = meta["issuer"].replace("{tenantid}", settings.entra_tenant_id)
-        claims = jwt.decode(token, key=key.key, algorithms=["RS256"], audience=settings.entra_client_id,
+        cfg = config()
+        issuer = meta["issuer"].replace("{tenantid}", cfg["tenant_id"])
+        claims = jwt.decode(token, key=key.key, algorithms=["RS256"], audience=cfg["client_id"],
                             issuer=issuer, leeway=60, options={"require": ["exp", "iat", "iss", "aud", "sub"]})
     except SsoError:
         raise
@@ -131,7 +203,7 @@ async def _verify_id_token(token: str, nonce: str, meta: dict) -> dict:
         raise SsoError(f"The sign-in token is not valid ({type(e).__name__}).")
     if claims.get("nonce") != nonce:
         raise SsoError("The sign-in token doesn't belong to this sign-in.")
-    if claims.get("tid", "").lower() != settings.entra_tenant_id.lower():
+    if claims.get("tid", "").lower() != config()["tenant_id"].lower():
         raise SsoError("Accounts from other organisations can't sign in here.")
     if not claims.get("oid"):
         raise SsoError("The sign-in token has no user id.")
@@ -146,7 +218,12 @@ def _user_for_claims(claims: dict) -> dict:
     role = max(roles, key=_RANK.index) if roles else None
 
     u = db.one("SELECT * FROM users WHERE entra_oid=?", (oid,))
-    if not u and upn:
+    # Linking by name trusts the name, so only a tenant member's UPN counts: never the `email` claim
+    # (unverified) and never a guest, whose name is set by their home directory (`idp` names it).
+    own_name = (claims.get("preferred_username") or claims.get("upn") or "").strip()
+    guest = bool(claims.get("idp")) and claims.get("idp") != claims.get("iss")
+    if not u and own_name and not guest:
+        upn = own_name
         # First Entra sign-in for an account an admin created with the same username (the UPN).
         u = db.one("SELECT * FROM users WHERE lower(username)=lower(?) AND entra_oid IS NULL", (upn,))
         if u:

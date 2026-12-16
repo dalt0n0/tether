@@ -13,7 +13,10 @@ from fastapi import HTTPException, Request, WebSocket
 from . import db
 from .settings import settings
 
-COOKIE = "hz_session"
+# With HTTPS the cookie carries the __Host- prefix: browsers then refuse a cookie of that name set with a
+# Domain attribute or over plain http, so a page on a sibling subdomain can't plant its own session here
+# ("cookie tossing") and make someone work, unknowingly, inside another person's account.
+COOKIE = "__Host-tether_session" if settings.cookie_secure else "hz_session"
 
 
 # ---- passwords (stdlib scrypt) -------------------------------------------------
@@ -115,7 +118,13 @@ def require_role(role: str):
 
 
 def ws_user(ws: WebSocket) -> dict | None:
-    user = _user_for_token(ws.cookies.get(COOKIE))
+    return ws_user_for_token(ws.cookies.get(COOKIE))
+
+
+def ws_user_for_token(token: str | None) -> dict | None:
+    """The account behind a WebSocket's session, checked again for every action on a long-lived socket:
+    disabling, deleting or demoting someone, or resetting their password, takes effect at once."""
+    user = _user_for_token(token)
     if not user or user["must_change_password"] or (settings.require_mfa and not user["mfa"]):
         return None
     return user

@@ -29,7 +29,7 @@ codes: dict[str, dict] = {}
 tokens: dict[str, float] = {}
 refresh: set[str] = set()
 
-server = MCPServer("mock-ninja")
+server = MCPServer("mock-oauth")
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -80,7 +80,7 @@ async def authorize(request: Request):
         codes[code] = {"challenge": p["code_challenge"], "client_id": p["client_id"], "redirect_uri": p["redirect_uri"]}
         q = {"code": code, "state": p["state"]}
         return RedirectResponse(p["redirect_uri"] + "?" + urlencode(q), 302)
-    return HTMLResponse(f"<h3>Mock sign-in</h3><p>Allow <b>{p['client_id']}</b> to access mock-ninja?</p>"
+    return HTMLResponse(f"<h3>Mock sign-in</h3><p>Allow <b>{p['client_id']}</b> to access mock-oauth?</p>"
                         f"<form method=post action='/authorize?{urlencode(p)}'><button id=approve>Approve</button></form>")
 
 
