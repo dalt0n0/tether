@@ -79,6 +79,14 @@ This release includes three internal security reviews. Their main results are be
   - Viewers can't add model connections.
   - CI runs every test suite, a container smoke test, `pip-audit`, `npm audit`, Bandit and CodeQL.
 
+### Dependencies
+
+- The container runs Python 3.15. The UI build stage uses Node 26, and the frontend builds with TypeScript 7 and
+  Vite 8.
+- Python packages updated: FastAPI 0.168, uvicorn 0.56, anthropic 2.20, mcp 2.3, cryptography 51, PyJWT 2.15.
+- GitHub Actions updated: `checkout`, `setup-python` and `setup-node` v7. CI tests the backend on Python 3.12 and
+  3.15.
+
 ### Upgrade notes
 
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
