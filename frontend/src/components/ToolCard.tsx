@@ -77,7 +77,7 @@ export function ApprovalCard({ a, onDecide, more = 0 }: { a: Approval; onDecide:
       ) : (
         <pre className="code">{a.command}</pre>
       )}
-      <div className="why">Flagged because {/^[A-Z][a-z]/.test(a.reason) ? a.reason.charAt(0).toLowerCase() + a.reason.slice(1) : a.reason}</div>
+      <div className="why">Why it needs approval: {a.reason}</div>
       <div className="row gap wrap">
         <button className="btn approve" onClick={() => onDecide({ decision: "approve", edited_command: editing && cmd !== a.command ? cmd : undefined })}>
           {editing ? "Run edited command" : "Approve and run"}

@@ -6,6 +6,8 @@ approval modes, MCP tools (with OAuth), charts, an admin panel with an audit log
 multiple users with roles and Entra ID sign-in, and **ephemeral, encrypted connect-back PowerShell sessions**
 to servers outside your network.
 
+![Tether chat: the agent's steps hang off one line, and a change waits for approval](docs/screenshots/chat-approval.png)
+
 ```
 Engineer's browser ──HTTPS──┐                        ┌── Server: elevated PowerShell window
                             ▼                        ▼     irm https://tether.example.com/c/<one-time code> | iex
@@ -18,6 +20,38 @@ Engineer's browser ──HTTPS──┐                        ┌── Server:
 
 Tether ships as one container. TLS, the public DNS name and the port forward are yours to run on a reverse
 proxy; a complete Traefik guide is below.
+
+## Screenshots
+
+The screenshots use sample data: a demo instance with made-up servers and a local model.
+
+**Chat.** Each step the agent takes is a point on one line: circles are read-only commands, squares are
+changes, and an amber switch is a change waiting for you. Approving, editing or denying it happens in the panel
+that takes the place of the message box.
+
+**Charts and tables in the answer.** The agent can draw a chart or table when numbers are easier to compare that way.
+
+![A chat about a full disk on SQL01, with a bar chart of free space by volume](docs/screenshots/chat-chart.png)
+
+**Sessions.** Servers you've connected with the one-line connect command, with how long until each closes.
+
+![The Sessions page with three open sessions: WEB02, SQL01 and DC01](docs/screenshots/sessions.png)
+
+**Dashboard.** Your tokens, commands and decisions over the last 7, 30 or 90 days.
+
+![The dashboard with tokens per day and commands per day](docs/screenshots/dashboard.png)
+
+**Admin: usage per person.** Tokens, model calls, chats and commands for each person, with their chats one click away.
+
+![Admin > Usage with one person's chats expanded](docs/screenshots/admin-usage.png)
+
+**Admin: model providers.** Shared connections everyone uses, or let each person bring their own. This one is a local Ollama server.
+
+![Admin > Model providers with a shared Ollama connection](docs/screenshots/admin-providers.png)
+
+**On a phone.** The same chat at phone width: the menu and chat list sit behind the top bar.
+
+<img src="docs/screenshots/chat-phone.png" alt="The chat at phone width, with the approval panel" width="320">
 
 ## How remote sessions work
 
