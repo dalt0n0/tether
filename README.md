@@ -89,7 +89,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
 | **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. Each person's chats, sessions and personal MCP servers are their own. |
-| **Admin panel** | Users, model providers, shared MCP servers, every active session (with *End session*), usage per person and model, the audit log, Entra ID sign-in and agent settings, in one place. |
+| **Admin panel** | Users, model providers, shared MCP servers, every active session (with *End session*), usage per person and model (with each person's chats), the audit log, Entra ID sign-in and agent settings, in one place. |
 | **Visualisation** | The agent can draw bar, line, area, pie, gauge and table charts inline (`render_chart`). The dashboard shows tokens per day and model, commands per day and host, approval decisions and live sessions. |
 | **MCP** | Stdio servers (`npx` / `uvx`, run inside the container) or streamable HTTP servers. HTTP servers can use **OAuth with auto-discovery** (see below), API-key headers or no auth. Their tools appear to the agent as `mcp__server__tool`. Tools marked read-only skip approval. |
 | **Audit log** | Every command and every session start and end: who, which server, from which IP, risk, decision, result, duration and output. Filterable, with CSV export. |
@@ -166,7 +166,9 @@ The account from `ADMIN_USERNAME`/`ADMIN_PASSWORD` is the first admin. Admins ad
 
 What belongs to whom:
 - **Chats** belong to the person who started them. Only they can send messages, approve commands or stop the
-  agent in them. Admins can read anyone's chat (*Everyone's chats* in the chat list) but can't act in it.
+  agent in them. Admins can read anyone's chat (**Admin > Usage**, *View chats* on a person's row) but can't act
+  in it. The owner or an admin can delete a chat; the deletion is recorded in the audit log, and the commands the
+  chat ran stay there.
 - **Sessions** belong to the person who created the connect command. Only they see the server, attach it to a
   chat or open its console. Admins see every live session under **Admin > Active sessions** and can end any.
 - **MCP servers**: admins add shared servers everyone's agent can use. Operators can add their own remote
