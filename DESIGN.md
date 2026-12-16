@@ -231,7 +231,7 @@ A near-black blue sheet, cool porcelain ink in three strengths, and a fixed thre
 - **Section** (650, 17px/24px): h2 section heads; 22px/30px only for the empty-chat greeting.
 - **Title** (650, 16px/22px): the chat title in the title block (15px on phones).
 - **Field Value** (600, 20px/28px, tabular figures): values in dashboard title blocks.
-- **Prompt** (550, 15px/23px, pure white, 74ch): the engineer's own message on the bus.
+- **Prompt** (550, 15px/23px, pure white, 74ch): the engineer's own message on the bus, set in a shaded box (sheet-2 fill, rule-3 border, 4px corners, 10px 14px padding) so each turn visibly starts with the person's words. It is the only bus step in a box.
 - **Body** (400, 14px/20px): default UI text. **Body Reading** (14px/22px, 76ch) for agent prose.
 - **Small** (12.5px/18px): metadata, hints, form labels (500, Ink 2).
 - **Label** (600, 11px/14px, 0.07em, uppercase, Ink 3): title-block field names (Server, Model, Mode), table headers, menu groups, the actor line on each step, the Live sessions group.

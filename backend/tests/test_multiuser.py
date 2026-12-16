@@ -165,6 +165,20 @@ def main():
             assert e.code == 4401
         assert admin.get(f"/api/conversations/{conv['id']}").json()["owner"] == "alice"
 
+        # ---- deleting chats: only the owner or an admin; admins list one person's chats from Usage
+        alice_id = conv["owner_id"]
+        assert bob.get(f"/api/conversations?owner={alice_id}").json() == []  # not an admin: own chats only
+        assert [c["id"] for c in admin.get(f"/api/conversations?owner={alice_id}").json()] == [conv["id"]]
+        spare = alice.post("/api/conversations", json={"model": "gpt-mock", "connection_id": shared_id}).json()
+        assert bob.delete(f"/api/conversations/{spare['id']}").status_code == 404
+        assert alice.delete(f"/api/conversations/{spare['id']}").status_code == 200
+        assert alice.get(f"/api/conversations/{spare['id']}").status_code == 404
+        tmp = alice.post("/api/conversations", json={"model": "gpt-mock", "connection_id": shared_id}).json()
+        assert admin.delete(f"/api/conversations/{tmp['id']}").status_code == 200
+        assert db.one("SELECT count(*) AS n FROM messages WHERE conversation_id=?", (tmp["id"],))["n"] == 0
+        logged = db.q("SELECT username, command FROM audit WHERE tool='chats' ORDER BY id")
+        assert logged[-1]["username"] == "admin" and "owned by alice" in logged[-1]["command"], logged
+
         # ---- personal mode with an allowed list
         r = admin.put("/api/admin/providers", json={"mode": "personal", "allowed": ["openai", "chatgpt"]})
         assert r.status_code == 200, r.text

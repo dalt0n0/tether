@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { NavLink, Navigate, useParams } from "react-router-dom";
+import { Fragment, useEffect, useState } from "react";
+import { Link, NavLink, Navigate, useParams } from "react-router-dom";
 import { api, fmtDur, fmtTime } from "../api";
 import { ProvidersAdmin } from "../components/Providers";
 import ModelSelect from "../components/ModelSelect";
@@ -85,7 +85,9 @@ const n = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)}M` : x >= 1e3 ? `${
 function Usage() {
   const [days, setDays] = useState(30);
   const [d, setD] = useState<any>(null);
-  useEffect(() => { api(`/api/admin/usage?days=${days}`).then(setD); }, [days]);
+  const [openUser, setOpenUser] = useState<number | null>(null);
+  const load = () => api(`/api/admin/usage?days=${days}`).then(setD);
+  useEffect(() => { load(); }, [days]);
   if (!d) return <div className="page muted">Loading…</div>;
   return (
     <div className="page">
@@ -96,10 +98,11 @@ function Usage() {
       <div className="card flush">
         <table className="table">
           <thead><tr><th>Person</th><th>Role</th><th className="num">Input tokens</th><th className="num">Output tokens</th>
-            <th className="num">Model calls</th><th className="num">Chats</th><th className="num">Commands</th><th className="num">Denied</th><th>Live</th><th>Last sign-in</th></tr></thead>
+            <th className="num">Model calls</th><th className="num">Chats</th><th className="num">Commands</th><th className="num">Denied</th><th>Live</th><th>Last sign-in</th><th /></tr></thead>
           <tbody>
             {d.users.map((u: any) => (
-              <tr key={u.id} className={u.disabled ? "muted" : ""}>
+              <Fragment key={u.id}>
+              <tr className={u.disabled ? "muted" : ""}>
                 <td><b>{u.display_name || u.username}</b>{u.display_name && <div className="muted small">{u.username}</div>}</td>
                 <td className="small">{u.role}{u.disabled ? " · disabled" : ""}</td>
                 <td className="num">{n(u.input_tokens)}</td><td className="num">{n(u.output_tokens)}</td>
@@ -107,7 +110,11 @@ function Usage() {
                 <td className="num">{u.commands}</td><td className="num">{u.denied}</td>
                 <td>{u.live_sessions ? <span className="pill green">{u.live_sessions}</span> : ""}</td>
                 <td className="small">{u.last_login ? fmtTime(u.last_login) : "never"}</td>
+                <td><button className="btn ghost small" aria-expanded={openUser === u.id}
+                  onClick={() => setOpenUser(openUser === u.id ? null : u.id)}>{openUser === u.id ? "Hide chats" : "View chats"}</button></td>
               </tr>
+              {openUser === u.id && <tr className="sub"><td colSpan={11}><UserChats uid={u.id} name={u.display_name || u.username} onChange={load} /></td></tr>}
+              </Fragment>
             ))}
           </tbody>
         </table>
@@ -126,6 +133,33 @@ function Usage() {
         </table>
       </div>
     </div>
+  );
+}
+
+function UserChats({ uid, name, onChange }: { uid: number; name: string; onChange: () => void }) {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const load = () => api<any[]>(`/api/conversations?owner=${uid}`).then(setRows);
+  useEffect(() => { load(); }, [uid]);
+  if (!rows) return <div className="muted small">Loading…</div>;
+  if (!rows.length) return <div className="muted small">{name} has no chats.</div>;
+  return (
+    <table className="table inner">
+      <thead><tr><th>Chat</th><th>Server</th><th>Last activity</th><th /></tr></thead>
+      <tbody>
+        {rows.map((c) => (
+          <tr key={c.id}>
+            <td>{c.running && <span className="live-dot" />} <Link to={`/chat/${c.id}`}>{c.title}</Link></td>
+            <td className="small">{c.host_name || "None"}</td>
+            <td className="small">{fmtTime(c.updated_at)}</td>
+            <td><button className="btn ghost small danger-text" onClick={async () => {
+              if (!confirm(`Delete ${name}'s chat "${c.title}"?\n\nIt can't be recovered. The audit log records the deletion.`)) return;
+              await api(`/api/conversations/${c.id}`, { method: "DELETE" });
+              load(); onChange();
+            }}>Delete</button></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 

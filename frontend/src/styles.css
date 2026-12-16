@@ -401,3 +401,19 @@ pre.output.err { color: var(--red-text); border-color: #4a2523; }
 }
 @media (max-width: 900px) { .chat-head .f.title-cell { justify-content: flex-start; } }
 .status-dot.wait { background: var(--amber); }
+
+.conv-row { position: relative; }
+.conv-row .conv { padding-right: 34px; }
+.conv-del { position: absolute; top: 8px; right: 6px; width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: var(--r);
+  background: transparent; color: var(--ink-3); cursor: pointer; opacity: 0; }
+.conv-row:hover .conv-del, .conv-del:focus-visible, .conv-row .conv.active + .conv-del { opacity: 1; }
+.conv-del:hover { color: var(--red-text); background: var(--sheet-2); }
+@media (hover: none) { .conv-del { opacity: 1; } }
+.table tr.sub > td { background: var(--rail); padding: 10px 16px 14px 32px; }
+.table.inner { background: transparent; } .table.inner th { padding-top: 4px; }
+/* The person's prompt: a shaded sheet on the bus, so each turn starts somewhere you can see. */
+.step.user-step { padding-top: 6px; }
+.step.user-step:not(:first-child) { margin-top: 10px; }
+.user-step .msg.user { background: var(--sheet-2); border: 1px solid var(--rule-3); border-radius: var(--r); padding: 10px 14px; width: fit-content; max-width: min(74ch, 100%); }
+.user-step .node.user { top: 9px; }
+.user-step .who { color: var(--ink-2); }

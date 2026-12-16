@@ -47,7 +47,6 @@ function itemsFromMessages(messages: any[]): Item[] {
 
 export default function Chat() {
   const { can } = useMe();
-  const [allUsers, setAllUsers] = useState(false);
   const [listOpen, setListOpen] = useState(false); // phones: the chat list replaces the chat
   const { id } = useParams();
   const cid = id ? Number(id) : null;
@@ -67,7 +66,7 @@ export default function Chat() {
   const stick = useRef(true);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const loadConvs = useCallback(() => api<Conversation[]>(`/api/conversations${allUsers ? "?all=true" : ""}`).then(setConvs), [allUsers]);
+  const loadConvs = useCallback(() => api<Conversation[]>("/api/conversations").then(setConvs), []);
   useEffect(() => {
     loadConvs();
     api<Host[]>("/api/hosts").then(setHosts);
@@ -237,6 +236,12 @@ export default function Chat() {
   };
 
   const { me } = useMe();
+  const removeChat = async (c: Conversation) => {
+    if (!confirm(`Delete "${c.title}"?\n\nThe whole conversation is removed and can't be recovered. The audit log keeps its commands.`)) return;
+    await api(`/api/conversations/${c.id}`, { method: "DELETE" });
+    if (c.id === cid) nav("/chat");
+    else loadConvs();
+  };
   const mine = !conv || conv.mine !== false;
   const canRun = can("operator") && mine;
   const shown = convs.filter((c) => !filter || `${c.title} ${c.host_name || ""}`.toLowerCase().includes(filter.toLowerCase()));
@@ -250,20 +255,23 @@ export default function Chat() {
       <div className="conv-list">
         {can("operator") && <button className="btn full" onClick={() => { setListOpen(false); newChat({ host_id: null as any }); }}><Icon name="plus" size={15} /> New chat</button>}
         <input className="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
-        {can("admin") && <label className="check small"><input type="checkbox" checked={allUsers} onChange={(e) => setAllUsers(e.target.checked)} /> Everyone's chats</label>}
         <div className="conv-scroll">
           {shown.map((c) => (
-            <Link key={c.id} to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")} onClick={() => setListOpen(false)}>
-              <div className="conv-title">
-                {c.running && <span className="live-dot" />}
-                {c.title}
-              </div>
-              <div className="muted small">
-                {c.host_name ? `${c.host_name} · ` : ""}
-                {allUsers && c.owner ? `${c.owner} · ` : ""}
-                {fmtTime(c.updated_at)}
-              </div>
-            </Link>
+            <div key={c.id} className="conv-row">
+              <Link to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")} onClick={() => setListOpen(false)}>
+                <div className="conv-title">
+                  {c.running && <span className="live-dot" />}
+                  {c.title}
+                </div>
+                <div className="muted small">
+                  {c.host_name ? `${c.host_name} · ` : ""}
+                  {fmtTime(c.updated_at)}
+                </div>
+              </Link>
+              {can("operator") && <button className="conv-del" title="Delete chat" aria-label={`Delete chat: ${c.title}`} onClick={() => removeChat(c)}>
+                <Icon name="trash" size={14} />
+              </button>}
+            </div>
           ))}
         </div>
       </div>
@@ -331,7 +339,7 @@ export default function Chat() {
             const lit = (running || pending.length > 0) && i < activeIdx ? " lit" : "";
             if (it.kind === "user")
               return (
-                <div key={i} className={"step" + lit}>
+                <div key={i} className={"step user-step" + lit}>
                   <span className="node user" />
                   <div className="who">{conv?.owner && !mine ? conv.owner : me?.display_name || me?.username || "You"}</div>
                   <div className="msg user">{it.text}</div>

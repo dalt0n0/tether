@@ -1108,10 +1108,13 @@ def _may_read(c: dict, user: dict) -> bool:
 
 
 @app.get("/api/conversations")
-def list_conversations(all: bool = False, user=User):
+def list_conversations(all: bool = False, owner: int | None = None, user=User):
+    """Your own chats. Admins may list one person's chats (owner=) or everyone's (all=true), from Admin > Usage."""
     sql = ("SELECT c.*, h.name AS host_name, u.username AS owner FROM conversations c "
            "LEFT JOIN hosts h ON h.id=c.host_id LEFT JOIN users u ON u.id=c.owner_id ")
-    if all and has_role(user, "admin"):
+    if owner is not None and has_role(user, "admin"):
+        rows = db.q(sql + "WHERE c.owner_id=? ORDER BY c.updated_at DESC LIMIT 500", (owner,))
+    elif all and has_role(user, "admin"):
         rows = db.q(sql + "ORDER BY c.updated_at DESC LIMIT 500")
     else:
         rows = db.q(sql + "WHERE c.owner_id=? ORDER BY c.updated_at DESC LIMIT 300", (user["id"],))
@@ -1166,7 +1169,8 @@ def patch_conversation(cid: int, body: ConvIn, user=Operator):
 
 @app.delete("/api/conversations/{cid}")
 async def delete_conversation(cid: int, user=Operator):
-    c = db.one("SELECT owner_id FROM conversations WHERE id=?", (cid,))
+    c = db.one("SELECT c.owner_id, c.title, u.username AS owner FROM conversations c "
+               "LEFT JOIN users u ON u.id=c.owner_id WHERE c.id=?", (cid,))
     if not c or (c["owner_id"] != user["id"] and not has_role(user, "admin")):
         raise HTTPException(404)
     r = runners.runners.get(cid)
@@ -1175,6 +1179,9 @@ async def delete_conversation(cid: int, user=Operator):
         runners.drop(cid)
     db.ex("DELETE FROM messages WHERE conversation_id=?", (cid,))
     db.ex("DELETE FROM conversations WHERE id=?", (cid,))
+    whose = "" if c["owner_id"] == user["id"] else f" (owned by {c['owner'] or 'a deleted user'})"
+    db.ex("INSERT INTO audit(ts,username,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?)",
+          (db.now(), user["username"], "chats", f"deleted chat {cid} \"{(c['title'] or '')[:70]}\"{whose}", "user", 1, 0))
     return {"ok": True}
 
 
