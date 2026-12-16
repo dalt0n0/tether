@@ -10,8 +10,8 @@ import socket
 import time
 import traceback
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -292,7 +292,8 @@ class ConversationRunner:
                 content = reply.content
                 self._append("assistant", content, meta={"model": conv["model"], "stop_reason": reply.stop_reason})
                 self.emit({"type": "assistant_message", "content": content})
-                calls = [ToolCall(b["id"], b["name"], b.get("input") or {}) for b in content if b.get("type") == "tool_use"]
+                calls = [ToolCall(b["id"], b["name"], b["input"] if isinstance(b.get("input"), dict) else {})
+                         for b in content if b.get("type") == "tool_use"]
                 if not calls:
                     break
                 results, meta = [], {}
@@ -320,7 +321,7 @@ class ConversationRunner:
         hosts = db.q("SELECT id, name, tags FROM hosts WHERE owner_id IS ? ORDER BY name", (conv["owner_id"],))
         lines = [
             "You are Tether, an operations agent that helps an MSP engineer troubleshoot and manage servers.",
-            f"Current date/time (UTC): {datetime.utcnow():%Y-%m-%d %H:%M}.",
+            f"Current date/time (UTC): {datetime.now(timezone.utc):%Y-%m-%d %H:%M}.",
             f"Approval mode: {conv['mode']}. "
             + {"approve": "Commands that may change state wait for the engineer's approval; read-only ones may run at once.",
                "auto": "Commands run without approval except a small set of dangerous patterns.",
@@ -496,7 +497,7 @@ class ConversationRunner:
             self.pending.pop(aid, None)
             self.pending_events.pop(aid, None)
         self.emit({"type": "approval_resolved", "approval_id": aid, "decision": res.get("decision")})
-        if res.get("decision") == "always" and p.always_key:
+        if res.get("decision") == "always" and p.always_key and not critical:
             self.allow_always.add(p.always_key)
             res["decision"] = "approve"
             res["how"] = "approved (always for this conversation)"
@@ -517,7 +518,7 @@ class ConversationRunner:
             self._audit(call, p, "denied", False, 0, msg)
             self.emit({"type": "tool_result", "tool_use_id": call.id, "output": msg, "is_error": True, **meta})
             return msg, True, meta
-        if auth.get("edited_command") and call.name == "remote_powershell":
+        if isinstance(auth.get("edited_command"), str) and auth["edited_command"].strip() and call.name == "remote_powershell":
             call.input = {**call.input, "command": auth["edited_command"]}
             p.command = auth["edited_command"]
             meta["edited"] = True
@@ -550,7 +551,11 @@ class ConversationRunner:
             if not host:
                 return "No such host. Call list_hosts, or ask the user to attach one.", True, {}
             timeout = max(5, min(int(a.get("timeout_seconds") or cfg("command_timeout")), 3600))
-            res = await remote.run(host["id"], a["command"], timeout=timeout, cancel=self.cancel_event,
+            # Exactly the text _prepare classified (and the approver saw), never a raw non-string value.
+            command = str(a.get("command", ""))
+            if not command.strip():
+                return "No command given.", True, {}
+            res = await remote.run(host["id"], command, timeout=timeout, cancel=self.cancel_event,
                                    by=f"{self.username} via Tether agent")
             return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count}
         if call.name == "list_hosts":

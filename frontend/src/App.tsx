@@ -129,6 +129,7 @@ export default function App() {
               <Icon name="signout" size={15} />
             </button>
           </div>
+          {me.version && <div className="version" title="Tether version">Tether v{me.version}</div>}
         </div>
       </aside>
       <main className="main">

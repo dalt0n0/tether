@@ -24,7 +24,7 @@ from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import db, providers  # noqa: E402
+from app import providers  # noqa: E402
 from app.main import app  # noqa: E402
 
 mock = FastAPI()

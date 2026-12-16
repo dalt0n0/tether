@@ -22,23 +22,24 @@ const MODE_INFO: Record<Mode, { label: string; hint: string }> = {
 
 function itemsFromMessages(messages: any[]): Item[] {
   const items: Item[] = [];
-  const byId: Record<string, ToolItem> = {};
+  // A Map, not an object: tool ids come from the model, and an id such as __proto__ must stay a plain key.
+  const byId = new Map<string, ToolItem>();
   for (const m of messages) {
     for (const b of m.content as any[]) {
       if (m.role === "user" && b.type === "text") items.push({ kind: "user", text: b.text });
       else if (b.type === "text" && b.text) items.push({ kind: "assistant", text: b.text });
       else if (b.type === "tool_use" || b.type === "server_tool_use") {
         const t: ToolItem = { kind: "tool", id: b.id, name: b.name, input: b.input, status: "done" };
-        byId[b.id] = t;
+        byId.set(String(b.id), t);
         items.push(t);
-      } else if (b.type === "tool_result" && byId[b.tool_use_id]) {
-        const t = byId[b.tool_use_id];
+      } else if (b.type === "tool_result" && byId.has(String(b.tool_use_id))) {
+        const t = byId.get(String(b.tool_use_id))!;
         t.result = typeof b.content === "string" ? b.content : JSON.stringify(b.content);
         t.is_error = b.is_error;
         t.meta = m.meta?.tools?.[b.tool_use_id];
-      } else if (b.type === "web_search_tool_result" && byId[b.tool_use_id]) {
+      } else if (b.type === "web_search_tool_result" && byId.has(String(b.tool_use_id))) {
         const r = Array.isArray(b.content) ? b.content.map((x: any) => `${x.title}\n${x.url}`).join("\n\n") : JSON.stringify(b.content);
-        byId[b.tool_use_id].result = r;
+        byId.get(String(b.tool_use_id))!.result = r;
       }
     }
   }
@@ -129,6 +130,9 @@ export default function Chat() {
       case "turn_end":
         setRunning(false);
         setApprovals({});
+        // A stopped turn sends no result for the step it was on; show it as the server stores it.
+        setItems((its) => its.map((t) => (t.kind === "tool" && (t.status === "running" || t.status === "awaiting")
+          ? { ...t, status: "done", is_error: true, result: t.result ?? "Interrupted by the user." } : t)));
         loadConvs();
         break;
       case "title":
@@ -386,6 +390,10 @@ export default function Chat() {
         {canRun && pending.length > 0 ? (
           <div className={"decision" + (pending[0].critical ? " critical" : "")}>
             <ApprovalCard key={pending[0].approval_id} a={pending[0]} more={pending.length - 1} onDecide={(d) => decide(pending[0], d)} />
+            {/* Deny refuses this one command and the agent carries on; this ends the whole turn. */}
+            <button className="btn ghost small decision-stop" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}>
+              <Icon name="stop" size={13} /> Stop the agent
+            </button>
           </div>
         ) : !canRun ? <div className="composer readonly">{!mine
           ? `This is ${conv?.owner || "someone else"}'s chat. You can read it; only they can use it.`

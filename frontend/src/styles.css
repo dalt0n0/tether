@@ -138,6 +138,7 @@ ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 22px; }
 .nav-foot .me-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .nav-foot .me-row b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-foot .me-row span { font-size: 11.5px; color: var(--ink-3); }
+.nav-foot .version { font: 500 11px/16px var(--mono); color: var(--ink-3); padding: 0 2px 2px; }
 .kbd-hint { color: var(--ink-3); font-size: 12px; display: flex; align-items: center; gap: 4px; }
 .nav-warn { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--amber-text); border: 1px solid #5c4420; background: var(--amber-wash); padding: 6px 8px; border-radius: var(--r); text-decoration: none !important; }
 .main { overflow: auto; min-width: 0; }
@@ -287,6 +288,7 @@ ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 22px; }
 /* the decision panel: a pending approval owns the bottom of the chat */
 .decision { border-top: 1px solid var(--amber); background: var(--amber-wash); padding: 14px 32px 16px; animation: rise .2s var(--ease); }
 .decision.critical { border-top-color: var(--red); background: var(--red-wash); }
+.decision .decision-stop { margin-top: 10px; color: var(--ink-2); }
 .approval { max-width: 940px; display: flex; flex-direction: column; gap: 10px; }
 .approval-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .approval-head .t { font-weight: 650; color: var(--amber-text); }

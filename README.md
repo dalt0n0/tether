@@ -233,6 +233,10 @@ The installer:
 
 Running it again (for example after `git pull`) keeps `.env`, the certificate and the database, and rebuilds.
 
+**Versions and upgrades.** Releases are tagged `vX.Y.Z` ([Semantic Versioning](docs/VERSIONING.md)); what changed is in
+[CHANGELOG.md](CHANGELOG.md). To upgrade, back up the data volume, `git fetch --tags && git checkout vX.Y.Z`, then run
+`bash deploy/install.sh` again. The running version is shown at the bottom of the sidebar.
+
 Then:
 1. **Set up your reverse proxy** (next section), public DNS for `tether.example.com` pointing at it, and
    the port forward of TCP 443 to it.

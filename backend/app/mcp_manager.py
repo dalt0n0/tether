@@ -96,13 +96,14 @@ class McpManager:
                     await session.initialize()
                     tools = []
                     cursor = None
-                    while True:
+                    for _page in range(20):  # a server that never stops paging can't hang or flood the agent
                         from mcp.types import PaginatedRequestParams
                         res = await session.list_tools(params=PaginatedRequestParams(cursor=cursor) if cursor else None)
                         tools.extend(res.tools)
                         cursor = getattr(res, "next_cursor", None)
-                        if not cursor:
+                        if not cursor or len(tools) >= 300:
                             break
+                    tools = tools[:300]
                     st.session, st.tools, st.status, st.error, st.auth_url = session, tools, "ready", "", ""
                     ready.set()
                     await st.stop.wait()

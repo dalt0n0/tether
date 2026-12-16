@@ -1,7 +1,5 @@
 """Run: python -m pytest backend/tests  (or python backend/tests/test_core.py)"""
-import asyncio
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -132,6 +130,29 @@ def test_totp():
     assert not verify_totp(secret, "000000x")
 
 
+def test_always_not_honoured_on_critical():
+    """A critical prompt can only be approved once: a crafted "always" answer must not unlock later commands."""
+    import asyncio
+    from app.agent import ConversationRunner, Prepared, ToolCall
+
+    async def go():
+        r = ConversationRunner(0)
+        call = ToolCall("t1", "remote_powershell", {"command": "Restart-Computer"})
+        for critical, want in ((True, "always"), (False, "approve")):
+            r.allow_always.clear()
+            p = Prepared("write", "x", "srv", "Restart-Computer", "remote:srv")
+            ask = asyncio.ensure_future(r._ask(call, p, critical=critical))
+            while not r.pending:
+                await asyncio.sleep(0)
+            r.resolve_approval(next(iter(r.pending)), {"decision": "always", "by": "t"})
+            res = await ask
+            assert res["decision"] == want, (critical, res)
+            assert bool(r.allow_always) is (not critical)
+
+    asyncio.run(go())
+
+
 if __name__ == "__main__":
     test_classifier(); test_always_confirm(); test_enrollment_single_use(); test_totp()
+    test_always_not_honoured_on_critical()
     print("all tests passed")

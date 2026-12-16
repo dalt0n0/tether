@@ -12,6 +12,7 @@ export interface Me {
   require_mfa: boolean;
   has_provider: boolean;
   provider_mode: "shared" | "personal";
+  version?: string;
   [k: string]: any;
 }
 

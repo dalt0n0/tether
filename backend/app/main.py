@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import re
 import time
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, mcp_oauth, providers, sso, workflows
+from . import __version__, db, mcp_oauth, providers, sso, workflows
 from .agent import DEFAULTS, MODES, _is_private_url, cfg, runners
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
@@ -42,7 +43,8 @@ async def lifespan(app: FastAPI):
     await remote.close_all()
 
 
-app = FastAPI(title="Tether", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+log = logging.getLogger("tether")
+app = FastAPI(title="Tether", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 User = Depends(require_user)          # any signed-in account (viewers included)
 Operator = Depends(require_role("operator"))  # may run things
 Admin = Depends(require_role("admin"))        # may change configuration and accounts
@@ -111,6 +113,7 @@ app.add_middleware(GuardMiddleware)
 
 
 _UNSAFE = ("POST", "PUT", "PATCH", "DELETE")
+MAX_PROMPT = 100_000  # characters in one chat message
 MAX_BODY = 2 * 1024 * 1024  # API bodies are small JSON; chat text goes over the WebSocket
 
 
@@ -234,6 +237,15 @@ def _sso_page(target: str) -> HTMLResponse:
                         f'<title>Signing in</title><p>Signing in… <a href="{escape(target)}">continue</a></p>')
 
 
+def _sso_message(e: Exception) -> str:
+    """What the sign-in page may show: an SsoError's message is written for users; anything else (a network
+    error) could carry internal details, so it gets a fixed text and goes to the server log."""
+    if isinstance(e, sso.SsoError) and str(e):
+        return str(e)
+    log.warning("Microsoft sign-in failed: %s: %s", type(e).__name__, e)
+    return "Microsoft sign-in is unreachable right now. Try again, or ask an admin to check the server log."
+
+
 def _audit_sso(username: str, request: Request, outcome: str, ok: bool) -> None:
     ip = request.client.host if request.client else "?"
     db.ex("INSERT INTO audit(ts,username,host,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?,?)",
@@ -247,7 +259,7 @@ async def entra_start(request: Request):
     try:
         url, binding = await sso.start(mcp_oauth.public_url())
     except (sso.SsoError, httpx.HTTPError) as e:
-        return _sso_page("/?sso_error=" + quote(str(e) or "Entra is unreachable"))
+        return _sso_page("/?sso_error=" + quote(_sso_message(e)))
     resp = RedirectResponse(url, status_code=302)
     # Lax (not Strict) so it comes back on the top-level redirect from Entra; only valid for this path.
     resp.set_cookie(sso.FLOW_COOKIE, binding, max_age=600, httponly=True, samesite="lax",
@@ -266,7 +278,7 @@ async def entra_callback(request: Request, code: str = "", state: str = "", erro
         u = await sso.finish(mcp_oauth.public_url(), code, state, request.cookies.get(sso.FLOW_COOKIE))
     except (sso.SsoError, httpx.HTTPError) as e:
         _audit_sso("?", request, f"refused: {str(e)[:150]}", False)
-        resp = _sso_page("/?sso_error=" + quote(str(e) or "Entra is unreachable"))
+        resp = _sso_page("/?sso_error=" + quote(_sso_message(e)))
     else:
         db.ex("UPDATE users SET last_login=? WHERE id=?", (db.now(), u["id"]))
         _audit_sso(u["username"], request, "signed in", True)
@@ -347,7 +359,8 @@ def me(request: Request, user=User):
             "has_provider": bool(providers.usable_connections(user["id"])),
             "enable_web_search": bool(cfg("enable_web_search")),
             "mfa_enabled": bool(u and u["totp_secret_enc"]), "require_mfa": settings.require_mfa,
-            "public_url": mcp_oauth.public_url(), "public_url_from_env": bool(settings.public_url)}
+            "public_url": mcp_oauth.public_url(), "public_url_from_env": bool(settings.public_url),
+            "version": __version__}
 
 
 class PasswordIn(BaseModel):
@@ -519,7 +532,12 @@ async def models(refresh: bool = False, user=User):
         try:
             entry["models"] = await providers.list_models(c, refresh)
         except Exception as e:
-            entry["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+            # Provider errors can name internal hosts (a shared local model server), so the details go only to
+            # whoever manages the connection: its owner, or an admin for a shared one. They also see it via Test.
+            log.warning("Listing models for connection %s failed: %s: %s", c["id"], type(e).__name__, e)
+            entry["error"] = ("Not answering. Use Test on this connection for the details."
+                              if c["owner_id"] == user["id"] or has_role(user, "admin")
+                              else "This connection isn't answering. Ask an admin to check it.")
         out.append(entry)
     return {"connections": out, "default": cfg("default_model"), "mode": providers.policy()["mode"]}
 
@@ -929,7 +947,7 @@ async def ws_agent(ws: WebSocket):
             elif msg.get("type") == "bye":
                 reason = str(msg.get("reason", "ended on the server"))[:200]
                 break
-    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError):
+    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError, KeyError):  # KeyError: a binary frame
         pass
     finally:
         session.closed.set()
@@ -1280,7 +1298,15 @@ def _own_conversation(cid: int, user: dict) -> dict:
 @app.patch("/api/conversations/{cid}")
 def patch_conversation(cid: int, body: ConvIn, user=Operator):
     _own_conversation(cid, user)
-    fields = body.model_dump(exclude_unset=True)
+    # host_id / connection_id may be cleared (null); the others are NOT NULL columns, so null means "unchanged".
+    fields = {k: v for k, v in body.model_dump(exclude_unset=True).items()
+              if v is not None or k in ("host_id", "connection_id")}
+    if "mode" in fields and fields["mode"] not in MODES:
+        raise HTTPException(400, "bad mode")
+    if "title" in fields:
+        fields["title"] = fields["title"].strip()[:200] or "New conversation"
+    if "model" in fields:
+        fields["model"] = fields["model"].strip()[:200] or cfg("default_model")
     _check_conv_refs(fields, user)
     if "web_search" in fields:
         fields["web_search"] = 1 if fields["web_search"] else 0
@@ -1357,12 +1383,18 @@ async def ws_conversation(ws: WebSocket, cid: int):
                 if t in ("user_message", "approval", "stop") and not (owner and has_role(user, "operator")):
                     await ws.send_json({"type": "error", "message": "Only the person who started this chat can use it."})
                     continue
-                if t == "user_message" and msg.get("text", "").strip():
+                if t == "user_message" and isinstance(msg.get("text"), str) and msg["text"].strip():
+                    if len(msg["text"]) > MAX_PROMPT:
+                        await ws.send_json({"type": "error", "message": f"Messages are limited to {MAX_PROMPT:,} characters."})
+                        continue
                     runner.submit(msg["text"], user["username"])
-                elif t == "approval":
+                elif t == "approval" and isinstance(msg.get("approval_id"), str):
+                    fb, edited = msg.get("feedback"), msg.get("edited_command")
                     runner.resolve_approval(msg["approval_id"], {
-                        "decision": msg.get("decision", "deny"), "feedback": msg.get("feedback"),
-                        "edited_command": msg.get("edited_command"), "by": user["username"]})
+                        "decision": msg.get("decision") if msg.get("decision") in ("approve", "always", "deny") else "deny",
+                        "feedback": fb[:4000] if isinstance(fb, str) else None,
+                        "edited_command": edited if isinstance(edited, str) and edited.strip() else None,
+                        "by": user["username"]})
                 elif t == "stop":
                     await runner.stop()
             except Exception as e:
@@ -1527,7 +1559,12 @@ def usage_by_user(days: int = 30, user=Admin):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True}  # public, so it doesn't say which version is running
+
+
+@app.get("/api/version")
+def version(user=User):
+    return {"version": __version__}
 
 
 # ---------------------------------------------------------------- static SPA ----
