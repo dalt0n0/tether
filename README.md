@@ -66,7 +66,8 @@ Nothing is installed on the servers and no server credentials are stored anywher
    needs no inbound ports, and the token can't be reused.
 4. Commands from the agent or the web console run in a PowerShell runspace **inside that window**, so state
    carries over between commands. Each command and a summary of its output are printed in the window
-   (`[10:42:01] alice via Tether agent > Get-Service …`) and written to `%ProgramData%\Tether\sessions\*.log`.
+   (`[10:42:01] alice via Tether agent > Get-Service …`) and written to `%ProgramData%\Tether\sessions\*.log`,
+   a folder only Administrators and SYSTEM can open (if that folder isn't safe to use, the log goes to your temp folder).
 5. The session ends, and nothing keeps running, when any of these happens:
    - 30 minutes with no commands (enforced by both sides);
    - the 8-hour hard limit is reached;
@@ -120,7 +121,8 @@ There is no persistence, service, scheduled task or stored secret on the server.
 **Web sign-in**
 - Optional Microsoft Entra ID single sign-on (OpenID Connect, code flow + PKCE; see "Single sign-on").
 - Passwords are hashed with scrypt.
-- Login tokens are stored hashed, in httpOnly, `Secure`, `SameSite=Strict` cookies.
+- Login tokens are stored hashed, in httpOnly, `Secure`, `SameSite=Strict` cookies with the `__Host-` prefix, so another
+  subdomain can't plant one. State-changing requests that a browser marks as cross-site are refused.
 - Failed sign-ins are limited per address and per account, and every sign-in is audited with its source IP.
 - TOTP two-factor uses any authenticator app, has replay protection, and can be required for everyone with
   `REQUIRE_MFA=true`.

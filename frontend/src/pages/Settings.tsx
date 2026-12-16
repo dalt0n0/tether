@@ -58,6 +58,9 @@ function Account() {
 
 function MyProvider() {
   const { me } = useMe();
+  if (me?.role === "viewer") {
+    return <div className="card muted small">Viewers don't chat with the agent, so there's no model connection to set up.</div>;
+  }
   if (me?.provider_mode !== "personal") {
     return <div className="card muted small">This server uses shared model connections set up by an admin, so there's nothing to add here.</div>;
   }

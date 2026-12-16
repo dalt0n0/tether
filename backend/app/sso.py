@@ -6,7 +6,9 @@
 - The ID token comes straight from Entra's token endpoint over TLS and is still fully verified:
   RS256 signature against Entra's published keys, audience, issuer, expiry and the nonce.
 - `state` is single use, expires in 10 minutes and is bound to the browser that started the
-  sign-in by a separate cookie, so a sign-in link can't be replayed or planted in someone else's browser.
+  sign-in by an encrypted flow cookie (which also carries the nonce and PKCE verifier, so nothing is
+  stored server-side until the callback), so a sign-in link can't be replayed or planted in someone
+  else's browser.
 - Users are matched by their immutable Entra object id (`oid`). The first time, an existing Tether
   account whose username equals the Entra UPN is linked to that oid.
 - Roles come from Entra app roles (Tether.Admin / Tether.Operator / Tether.Viewer) and are synced at
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
 import time
 from urllib.parse import urlencode
@@ -123,7 +126,12 @@ async def _signing_key(kid: str) -> jwt.PyJWK:
 
 
 # ---- sign-in flow ---------------------------------------------------------------------
-_pending: dict[str, dict] = {}  # state -> {binding, nonce, verifier, exp}
+# The flow's secrets (state, nonce, PKCE verifier, expiry) live in the browser's flow cookie, encrypted and
+# authenticated with the vault key, so starting a sign-in stores nothing here: anyone able to reach the
+# start URL can't fill up memory or crowd out real sign-ins. Only states already used are remembered,
+# until they expire, so a callback can't be replayed.
+_used: dict[str, float] = {}  # state -> expiry
+FLOW_SECONDS = 600
 
 
 def redirect_uri(public_url: str) -> str:
@@ -131,29 +139,41 @@ def redirect_uri(public_url: str) -> str:
 
 
 async def start(public_url: str) -> tuple[str, str]:
-    """Returns (authorize URL, browser-binding value for the flow cookie)."""
-    now = time.time()
-    for s in [s for s, v in _pending.items() if v["exp"] < now]:
-        _pending.pop(s, None)
-    if len(_pending) > 1000:
-        raise SsoError("Too many sign-ins in progress. Try again in a few minutes.")
-    state, nonce, verifier, binding = (secrets.token_urlsafe(32) for _ in range(4))
-    _pending[state] = {"binding": hashlib.sha256(binding.encode()).hexdigest(), "nonce": nonce,
-                       "verifier": verifier, "exp": now + 600}
+    """Returns (authorize URL, value for the flow cookie)."""
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    cookie = encrypt(json.dumps({"s": state, "n": nonce, "v": verifier, "e": time.time() + FLOW_SECONDS}))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     q = {"client_id": config()["client_id"], "response_type": "code", "response_mode": "query",
          "redirect_uri": redirect_uri(public_url), "scope": "openid profile email", "state": state,
          "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256"}
-    return (await _metadata())["authorization_endpoint"] + "?" + urlencode(q), binding
+    return (await _metadata())["authorization_endpoint"] + "?" + urlencode(q), cookie
 
 
-async def finish(public_url: str, code: str, state: str, binding: str | None) -> dict:
+def _spend(state: str, exp: float) -> None:
+    now = time.time()
+    for s in [s for s, e in _used.items() if e < now]:
+        _used.pop(s, None)
+    if len(_used) > 20000:  # keep it bounded; Entra's codes are single use anyway
+        for s in sorted(_used, key=_used.get)[:10000]:
+            _used.pop(s, None)
+    _used[state] = exp
+
+
+async def finish(public_url: str, code: str, state: str, cookie: str | None) -> dict:
     """Validates the callback and returns the Tether user row to sign in."""
-    flow = _pending.pop(state or "", None)  # single use, whatever happens next
-    if not flow or flow["exp"] < time.time():
-        raise SsoError("This sign-in link expired or was already used. Start again.")
-    if not binding or not secrets.compare_digest(flow["binding"], hashlib.sha256(binding.encode()).hexdigest()):
+    expired = SsoError("This sign-in link expired or was already used. Start again.")
+    if not state or state in _used:
+        raise expired
+    if not cookie:
         raise SsoError("This sign-in was started in a different browser. Start again.")
+    try:
+        flow = json.loads(decrypt(cookie) or "{}")
+    except Exception:  # noqa: BLE001 - tampered, or from before a SECRET_KEY change
+        raise SsoError("This sign-in was started in a different browser. Start again.")
+    if not secrets.compare_digest(str(flow.get("s", "")), state) or float(flow.get("e", 0)) < time.time():
+        raise expired
+    _spend(state, float(flow["e"]))  # single use, whatever happens next
+    flow = {"nonce": flow["n"], "verifier": flow["v"]}
     meta = await _metadata()
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.post(meta["token_endpoint"], data={

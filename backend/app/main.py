@@ -23,7 +23,7 @@ from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
                        ensure_admin, has_role, hash_password, new_totp_secret, require_role, require_user,
-                       temp_password, totp_uri, verify_password, verify_totp, ws_user)
+                       temp_password, totp_uri, verify_password, verify_totp, ws_user, ws_user_for_token)
 from .settings import settings
 
 
@@ -86,6 +86,8 @@ class GuardMiddleware:
             return await PlainTextResponse("Not found", 404)(scope, receive, send)
         if scope["type"] == "websocket":
             return await self.app(scope, receive, send)
+        if _body_too_large(scope):
+            return await JSONResponse({"detail": "Request too large"}, 413)(scope, receive, send)
         if not path.startswith(PUBLIC_PREFIXES) and _cross_site(scope):
             return await JSONResponse({"detail": "Cross-site request refused"}, 403)(scope, receive, send)
 
@@ -109,6 +111,17 @@ app.add_middleware(GuardMiddleware)
 
 
 _UNSAFE = ("POST", "PUT", "PATCH", "DELETE")
+MAX_BODY = 2 * 1024 * 1024  # API bodies are small JSON; chat text goes over the WebSocket
+
+
+def _body_too_large(scope) -> bool:
+    for k, v in scope.get("headers", []):
+        if k.lower() == b"content-length":
+            try:
+                return int(v) > MAX_BODY
+            except ValueError:
+                return True
+    return False
 
 
 def _cross_site(scope) -> bool:
@@ -311,7 +324,8 @@ def mfa_disable(body: MfaIn, user=User):
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
     delete_session(request.cookies.get(COOKIE))
-    response.delete_cookie(COOKIE)
+    # Same attributes as when it was set: browsers ignore a __Host- cookie deletion without Secure.
+    response.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=settings.cookie_secure)
     return {"ok": True}
 
 
@@ -346,6 +360,8 @@ def change_password(body: PasswordIn, request: Request, user=User):
     u = db.one("SELECT * FROM users WHERE id=?", (user["id"],))
     if not verify_password(body.current, u["pw_hash"]):
         raise HTTPException(400, "Current password is wrong")
+    if len(body.new) > 1024:
+        raise HTTPException(400, "Use at most 1024 characters")
     if len(body.new) < 12:
         raise HTTPException(400, "Use at least 12 characters")
     if body.new == body.current:
@@ -375,6 +391,18 @@ def _audit_user_admin(actor: dict, action: str) -> None:
 def _active_admins(excluding: int | None = None) -> int:
     return db.one("SELECT count(*) AS n FROM users WHERE role='admin' AND disabled=0 AND id<>?",
                   (excluding or -1,))["n"]
+
+
+async def _end_activity(uid: int, reason: str) -> None:
+    """Someone lost the right to run things: stop their agent turns and close their server sessions, which
+    would otherwise carry on (a turn in Auto mode keeps running commands)."""
+    for row in db.q("SELECT id FROM conversations WHERE owner_id=?", (uid,)):
+        r = runners.runners.get(row["id"])
+        if r and r.running:
+            await r.stop()
+    for hid, s in list(remote.sessions.items()):
+        if s.host.get("owner_id") == uid:
+            await remote.disconnect(hid, reason)
 
 
 class UserIn(BaseModel):
@@ -412,7 +440,7 @@ def create_user(body: UserIn, user=Admin):
 
 
 @app.put("/api/users/{uid}")
-def update_user(uid: int, body: UserPatch, user=Admin):
+async def update_user(uid: int, body: UserPatch, user=Admin):
     u = db.one("SELECT * FROM users WHERE id=?", (uid,))
     if not u:
         raise HTTPException(404)
@@ -423,6 +451,8 @@ def update_user(uid: int, body: UserPatch, user=Admin):
         if u["role"] == "admin" and _active_admins(excluding=uid) == 0:
             raise HTTPException(400, "There must be at least one active admin")
         db.ex("UPDATE users SET role=? WHERE id=?", (body.role, uid))
+        if body.role == "viewer":
+            await _end_activity(uid, f"role changed to viewer by {user['username']}")
         changes.append(f"role {u['role']} -> {body.role}")
     if body.disabled is not None and body.disabled != bool(u["disabled"]):
         if uid == user["id"]:
@@ -432,6 +462,7 @@ def update_user(uid: int, body: UserPatch, user=Admin):
         db.ex("UPDATE users SET disabled=? WHERE id=?", (int(body.disabled), uid))
         if body.disabled:
             delete_user_sessions(uid)
+            await _end_activity(uid, f"account disabled by {user['username']}")
         changes.append("disabled" if body.disabled else "enabled")
     if body.display_name is not None:
         db.ex("UPDATE users SET display_name=? WHERE id=?", (body.display_name.strip()[:80] or None, uid))
@@ -464,7 +495,7 @@ def reset_user_mfa(uid: int, user=Admin):
 
 
 @app.delete("/api/users/{uid}")
-def delete_user(uid: int, user=Admin):
+async def delete_user(uid: int, user=Admin):
     u = db.one("SELECT * FROM users WHERE id=?", (uid,))
     if not u:
         raise HTTPException(404)
@@ -473,6 +504,7 @@ def delete_user(uid: int, user=Admin):
     if u["role"] == "admin" and _active_admins(excluding=uid) == 0:
         raise HTTPException(400, "There must be at least one active admin")
     delete_user_sessions(uid)
+    await _end_activity(uid, f"account deleted by {user['username']}")
     db.ex("DELETE FROM users WHERE id=?", (uid,))
     _audit_user_admin(user, f"deleted {u['username']}")
     return {"ok": True}
@@ -625,7 +657,7 @@ def list_connections(scope: str = "personal", user=User):
 
 
 @app.post("/api/providers/connections")
-def add_connection(body: ConnectionIn, user=User):
+def add_connection(body: ConnectionIn, user=Operator):
     kind = providers.KINDS.get(body.kind)
     if not kind:
         raise HTTPException(400, "Unknown provider")
@@ -654,7 +686,7 @@ def add_connection(body: ConnectionIn, user=User):
 
 
 @app.put("/api/providers/connections/{cid}")
-def update_connection(cid: int, body: ConnectionIn, user=User):
+def update_connection(cid: int, body: ConnectionIn, user=Operator):
     c = _connection_for(cid, user)
     base = _check_base_url(body.base_url, c["kind"]) if c["owner_id"] is None else c["base_url"]
     if c["kind"] == "chatgpt":
@@ -681,7 +713,7 @@ def delete_connection(cid: int, user=User):
 
 
 @app.post("/api/providers/connections/{cid}/test")
-async def test_connection(cid: int, user=User):
+async def test_connection(cid: int, user=Operator):
     c = _connection_for(cid, user)
     try:
         ms = await providers.list_models(c, refresh=True)
@@ -695,7 +727,7 @@ class PastedUrl(BaseModel):
 
 
 @app.post("/api/providers/connections/{cid}/chatgpt/start")
-def chatgpt_start(cid: int, user=User):
+def chatgpt_start(cid: int, user=Operator):
     c = _connection_for(cid, user)
     if c["kind"] != "chatgpt":
         raise HTTPException(400)
@@ -703,7 +735,7 @@ def chatgpt_start(cid: int, user=User):
 
 
 @app.post("/api/providers/connections/{cid}/chatgpt/finish")
-async def chatgpt_finish(cid: int, body: PastedUrl, user=User):
+async def chatgpt_finish(cid: int, body: PastedUrl, user=Operator):
     c = _connection_for(cid, user)
     if c["kind"] != "chatgpt":
         raise HTTPException(400)
@@ -810,6 +842,8 @@ def new_join_code(body: JoinIn, user=Operator):
     base = mcp_oauth.public_url()
     if not base.startswith("https://") and not settings.allow_insecure_agent:
         raise HTTPException(400, "Set PUBLIC_URL to this server's https:// address (the port-forwarded name) first.")
+    if not _SAFE_SERVER.match(base):
+        raise HTTPException(400, "This server's public address has unexpected characters. Set PUBLIC_URL.")
     code, exp = enrollment.new_code(user["username"], body.label[:80], user["id"])
     url = f"{base}/c/{code}"
     return {"code": code, "expires_at": exp, "url": url,
@@ -819,16 +853,26 @@ def new_join_code(body: JoinIn, user=Operator):
 
 _CONNECT_TEMPLATE = (Path(__file__).parent / "connect.ps1").read_text(encoding="utf-8")
 _code_hits: dict[str, list[float]] = {}
+# The address is pasted into a script that runs elevated, inside single quotes: allow only URL characters.
+_SAFE_SERVER = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?(/[A-Za-z0-9._~\-/]*)?$")
 
 
 @app.get("/c/{code}")
 def connect_script(code: str, request: Request):
     """Public: hands out the connect script for a valid, unused join code (then the code is spent)."""
     ip = request.client.host if request.client else "?"
-    hits = [t for t in _code_hits.get(ip, []) if t > time.time() - 300]
+    now = time.time()
+    hits = [t for t in _code_hits.get(ip, []) if t > now - 300]
     if len(hits) >= 20:
         return PlainTextResponse("Too many attempts.", 429)
-    _code_hits[ip] = hits + [time.time()]
+    _code_hits[ip] = hits + [now]
+    if len(_code_hits) > 20000:  # public endpoint: keep the table bounded (IPv6 offers endless addresses)
+        for k in [k for k, v in _code_hits.items() if not v or v[-1] < now - 300]:
+            _code_hits.pop(k, None)
+        if len(_code_hits) > 20000:
+            _code_hits.clear()
+    if not _SAFE_SERVER.match(mcp_oauth.public_url()):
+        return PlainTextResponse("Tether's public address isn't set correctly (PUBLIC_URL).", 503)
     if len(remote.sessions) >= settings.max_sessions:
         return PlainTextResponse("Tether has reached its session limit.", 503)
     token = enrollment.redeem_code(code) if 10 <= len(code) <= 64 else None
@@ -1273,21 +1317,41 @@ async def ws_conversation(ws: WebSocket, cid: int):
     if not user or not _origin_ok(ws) or not conv or not _may_read(conv, user):
         await ws.close(code=4401)
         return
-    owner = conv["owner_id"] == user["id"]
+    token = ws.cookies.get(COOKIE)
     await ws.accept()
     runner = runners.get(cid)
     q: asyncio.Queue = asyncio.Queue()
     runner.subscribers.add(q)
     await ws.send_json(runner.snapshot())
 
+    def still_allowed() -> dict | None:
+        """The account as it is now: a disabled, deleted or signed-out user loses the socket at once."""
+        u = ws_user_for_token(token)
+        c = db.one("SELECT owner_id FROM conversations WHERE id=?", (cid,)) if u else None
+        return u if u and c and _may_read(c, u) else None
+
     async def pump():
         while True:
-            await ws.send_json(await q.get())
+            try:
+                ev = await asyncio.wait_for(q.get(), timeout=30)
+            except asyncio.TimeoutError:
+                if not still_allowed():
+                    await ws.close(code=4401)
+                    return
+                continue
+            await ws.send_json(ev)
 
     pump_task = asyncio.create_task(pump())
     try:
         while True:
             msg = await ws.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            user = still_allowed()
+            if not user:
+                await ws.close(code=4401)
+                break
+            owner = conv["owner_id"] == user["id"]
             t = msg.get("type")
             try:
                 if t in ("user_message", "approval", "stop") and not (owner and has_role(user, "operator")):
@@ -1341,10 +1405,22 @@ async def ws_console(ws: WebSocket, hid: int):
                                                  res.output[:20000]))
         await ws.send_json({"type": "result", **res.as_dict()})
 
+    token = ws.cookies.get(COOKIE)
     try:
         while True:
             msg = await ws.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            # Checked again for every command: disabling, demoting or deleting someone, or ending their
+            # sign-in, stops an open console at once.
+            now_user = ws_user_for_token(token)
+            if not now_user or now_user["id"] != user["id"] or not has_role(now_user, "operator"):
+                cancel.set()
+                await ws.close(code=4401)
+                break
             if msg.get("type") == "exec":
+                if not isinstance(msg.get("command"), str):
+                    continue
                 if running and not running.done():
                     await ws.send_json({"type": "error", "message": "A command is still running"})
                     continue
@@ -1374,7 +1450,7 @@ def audit(host: str | None = None, tool: str | None = None, decision: str | None
     if q:
         where.append("(command LIKE ? OR output LIKE ?)"); params += [f"%{q}%", f"%{q}%"]
     sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY ts DESC LIMIT ? OFFSET ?"
-    return db.q(sql, params + [min(limit, 1000), offset])
+    return db.q(sql, params + [max(1, min(limit, 1000)), max(0, offset)])  # LIMIT -1 would mean no limit
 
 
 @app.get("/api/stats")

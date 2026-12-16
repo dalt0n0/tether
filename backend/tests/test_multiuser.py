@@ -265,6 +265,32 @@ def main():
         db.set_setting("detected_public_url", "http://testserver")
         alice.get("/api/me", headers={"host": "attacker.example"})
         assert db.get_setting("detected_public_url") == "http://testserver"
+
+        # ---- the connect script only ever embeds a plain URL (it runs elevated, inside single quotes)
+        from app.main import _SAFE_SERVER
+        assert _SAFE_SERVER.match("https://tether.example.com") and _SAFE_SERVER.match("http://10.0.0.5:8000/tether")
+        for bad in ("https://x.example/'; Remove-Item C:\\ -Recurse; '", "https://x.example/$(whoami)", "javascript:x"):
+            assert not _SAFE_SERVER.match(bad), bad
+
+        # ---- viewers run nothing, so they can't add model connections either
+        vic, _ = new_user(admin, "vic", "viewer")
+        assert vic.post("/api/providers/connections", json={"scope": "personal", "kind": "openai",
+                                                            "api_key": "k"}).status_code == 403
+        vic.__exit__(None, None, None)
+
+        # ---- disabling someone closes their open chat socket at the next action
+        cid = alice.post("/api/conversations", json={"title": "revoke"}).json()["id"]
+        with alice.websocket_connect(f"/ws/conversations/{cid}", headers={"origin": "http://testserver"}) as ws:
+            ws.receive_json()  # snapshot
+            assert admin.put(f"/api/users/{alice_id}", json={"disabled": True}).status_code == 200
+            ws.send_json({"type": "user_message", "text": "still here?"})
+            try:
+                ev = ws.receive_json()
+                closed = False
+            except Exception:  # noqa: BLE001 - WebSocketDisconnect
+                closed = True
+            assert closed, ev
+        assert admin.put(f"/api/users/{alice_id}", json={"disabled": False}).status_code == 200
         for c in (alice, bob):
             c.__exit__(None, None, None)
     server.should_exit = True
