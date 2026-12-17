@@ -102,6 +102,24 @@ def pdf(text, pages=1):
     return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
 
 
+def scanned_pdf(w=60, h=80):
+    """A one-page PDF that is only an image (a gray box): what a scanner makes."""
+    pixels = zlib.compress(bytes([200]) * (w * h))
+    img = (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 "
+           f"/Filter /FlateDecode /Length {len(pixels)} >>\nstream\n").encode() + pixels + b"\nendstream"
+    draw = b"q 300 400 0 0 100 100 cm /Im1 Do Q"
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>",
+            b"<< /Length " + str(len(draw)).encode() + b" >>\nstream\n" + draw + b"\nendstream", img]
+    out, offs = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += f"{i} 0 obj\n".encode() + o + b"\nendobj\n"
+    x = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n".encode()
+
+
 def office(files: dict) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -128,6 +146,10 @@ def check_inspect():
     i = attachments.inspect(pdf("The code word is HELIOTROPE."), "a.pdf")
     assert i["kind"] == "pdf" and i["pages"] == 1 and "HELIOTROPE" in i["text"], i
     assert attachments.inspect(pdf("x", pages=3), "b.pdf")["pages"] == 3
+    assert not i["renders"]  # a page of text is not a scan, however short
+    s = attachments.inspect(scanned_pdf(), "scan.pdf")
+    assert [p for p, _ in s["renders"]] == [1] and s["renders"][0][1].startswith(b"\x89PNG"), s["renders"]
+    assert attachments._image_type(s["renders"][0][1]) == "image/png" and s["cost"] >= attachments.IMAGE_COST
     try:
         attachments.inspect(pdf("x", pages=101), "big.pdf")
         raise AssertionError("101 pages accepted")
@@ -310,6 +332,15 @@ def main():
         assert content[0]["source"] == {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png()).decode()}
         assert "Hatz sees HELIOTROPE" in content[1]["text"] and content[2]["text"] == "Look"
 
+        # a scanned PDF reaches Hatz as its (empty) text, a note, and an image of the page
+        scan = upload(alice, scanned_pdf(), "scan.pdf").json()
+        assert scan["scanned_pages"] == 1, scan
+        turn(alice, hconv["id"], "And this scan", [scan["id"]])
+        content = seen["hatz"][-1]["messages"][-1]["content"]
+        assert [b["type"] for b in content] == ["text", "image", "text"], content
+        assert "Page 1 has little or no text (scanned); its image follows" in content[0]["text"]
+        assert content[1]["source"]["media_type"] == "image/png"
+
         # the Anthropic API itself gets the PDF as a document
         msgs = attachments.expand([{"role": "user", "content": [attachments.ref(db.one("SELECT * FROM attachments WHERE id=?", (doc,)))]}], True)
         assert msgs[0]["content"][0]["type"] == "document" and msgs[0]["content"][0]["title"] == "h.pdf"
@@ -327,7 +358,7 @@ def main():
         real = providers.context_window
         providers.context_window = lambda c, m: 1500  # ~4,500 characters: room for one image, not three
         try:
-            sent = r._context_messages(r.conv(), conn)
+            sent = r._context_messages(r.conv(), conn, "anthropic.claude-sonnet-mock")
         finally:
             providers.context_window = real
         first, last = sent[0]["content"], sent[-1]["content"]

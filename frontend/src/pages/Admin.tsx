@@ -223,7 +223,9 @@ function AgentSettings() {
       default_model: s.default_model, auto_approve_readonly: s.auto_approve_readonly, enable_web_search: s.enable_web_search,
       web_search_max_uses: Number(s.web_search_max_uses), max_steps: Number(s.max_steps), command_timeout: Number(s.command_timeout),
       system_prompt_extra: s.system_prompt_extra, always_confirm: patterns.split("\n").map((p) => p.trim()).filter(Boolean),
-    } });
+      auto_models: s.auto_models?.fast && s.auto_models?.strong ? s.auto_models : null, compact_at: Number(s.compact_at),
+    } }).catch((e) => { setMsg(""); alert(e.message); return null; });
+    if (!r) return;
     setS(r);
     setMsg("Saved.");
     setTimeout(() => setMsg(""), 2500);
@@ -236,6 +238,29 @@ function AgentSettings() {
         <label>Default model for new chats<ModelSelect value={s.default_model || "sonnet"} onChange={(m) => setS({ ...s, default_model: m })} /></label>
         <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow web search (Hatz AI and Anthropic connections; off in each chat until turned on there)</label>
         <label>Web searches per reply<input type="number" min={1} max={10} value={s.web_search_max_uses} onChange={(e) => setS({ ...s, web_search_max_uses: e.target.value })} /></label>
+      </div>
+      <div className="card">
+        <h3>Auto model</h3>
+        <p className="muted small">Pair a fast model with a strong one and people can pick <b>Auto</b> in any chat. A turn starts on the fast
+          model for quick questions and on the strong one for diagnosis or change work; the strong model takes over when a command fails or is
+          denied, and always plans changes. If one model errors, the other answers. Both come from shared connections.</p>
+        <div className="grid2">
+          <label>Fast model<ModelSelect sharedOnly allowAuto={false} value={s.auto_models?.fast?.model || "Pick a model"} connectionId={s.auto_models?.fast?.connection_id}
+            onChange={(m, c) => setS({ ...s, auto_models: { ...(s.auto_models || {}), fast: { model: m, connection_id: c } } })} /></label>
+          <label>Strong model<ModelSelect sharedOnly allowAuto={false} value={s.auto_models?.strong?.model || "Pick a model"} connectionId={s.auto_models?.strong?.connection_id}
+            onChange={(m, c) => setS({ ...s, auto_models: { ...(s.auto_models || {}), strong: { model: m, connection_id: c } } })} /></label>
+        </div>
+        {s.auto_models && <div><button className="btn ghost small" onClick={() => setS({ ...s, auto_models: null })}>Turn Auto off</button></div>}
+      </div>
+      <div className="card">
+        <h3>Long chats</h3>
+        <label>Summarise the older part of a chat once it fills this share of the model's context window
+          <select value={String(s.compact_at)} onChange={(e) => setS({ ...s, compact_at: e.target.value })}>
+            {[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => <option key={v} value={String(v)}>{Math.round(v * 100)}%</option>)}
+          </select>
+        </label>
+        <p className="muted small">The summary keeps the request, findings, changes made and open questions; the full chat stays visible to
+          people. Anyone can also type /compact in a chat.</p>
       </div>
       <div className="card">
         <h3>Safety</h3>

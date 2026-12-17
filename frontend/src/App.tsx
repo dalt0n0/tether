@@ -4,6 +4,7 @@ import { api, fmtDur } from "./api";
 import Icon, { Mark } from "./components/Icon";
 import Login from "./pages/Login";
 import Chat from "./pages/Chat";
+import PrintChat from "./pages/PrintChat";
 import Sessions from "./pages/Sessions";
 import Console from "./pages/Console";
 import Workflows from "./pages/Workflows";
@@ -89,6 +90,8 @@ export default function App() {
     );
 
   const isAdmin = me.role === "admin";
+  const printing = loc.pathname.match(/^\/chat\/(\d+)\/print$/);
+  if (printing) return <MeContext.Provider value={me}><PrintChat id={Number(printing[1])} /></MeContext.Provider>;
   return (
     <MeContext.Provider value={me}>
     <div className="shell">

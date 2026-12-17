@@ -6,4 +6,5 @@ mcp>=2.3.0
 cryptography>=51.0.1
 qrcode>=8.2
 pypdf>=7.4.0
+pypdfium2>=5.15.2  # renders scanned PDF pages to images
 pyjwt[crypto]>=2.15.1

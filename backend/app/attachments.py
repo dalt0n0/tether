@@ -6,7 +6,8 @@ model when the history is built for a call, in the form that provider accepts:
 
   images        every provider, as an image block (models without vision will refuse them)
   PDFs          the PDF itself to the Anthropic API, which reads text and pages visually; everyone else gets the
-                text extracted from it (Hatz refuses PDF document blocks, and OpenAI-style models ignore them)
+                text extracted from it (Hatz refuses PDF document blocks, and OpenAI-style models ignore them),
+                plus an image of each page that has little or no text (a scan), rendered at upload
   Office/text   the extracted text, wrapped in a <file> element with the file's name
 """
 from __future__ import annotations
@@ -16,7 +17,9 @@ import html
 import io
 import re
 import secrets
+import struct
 import zipfile
+import zlib
 
 from . import db
 
@@ -29,6 +32,10 @@ MAX_PDF_PAGES = 100
 MAX_CHARS = 400_000  # extracted text kept per file (~100k tokens)
 MAX_MESSAGE_BYTES = 24 * 1024 * 1024  # files sent with one model call, before base64; providers cap requests near 32 MB
 UNSENT_TTL = 24 * 3600  # uploads never sent with a message are removed after a day
+SCAN_TEXT = 40  # a PDF page with an image and fewer characters of text than this is a scan: it is rendered
+MAX_RENDERED_PAGES = 20
+MAX_RENDERED_BYTES = 12 * 1024 * 1024
+RENDER_EDGE = 1568  # longest side in pixels: what Anthropic models read without downscaling
 
 IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
 IMAGE_COST = 1600 * 3  # history budget is counted in characters (~3 per token); an image is ~1.6k tokens
@@ -128,7 +135,59 @@ def _office_text(z: zipfile.ZipFile, kind: str) -> str:
     return "\n".join(out)
 
 
-def _pdf_text(data: bytes) -> tuple[str, int]:
+def _png_gray(width: int, height: int, stride: int, buf: bytes) -> bytes:
+    """An 8-bit grayscale PNG, encoded here so page rendering needs no imaging library."""
+    rows = b"".join(b"\x00" + buf[y * stride: y * stride + width] for y in range(height))
+
+    def chunk(t: bytes, d: bytes) -> bytes:
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def _render(data: bytes, pages: list[int]) -> list[tuple[int, bytes]]:
+    """Images of the given pages (1-based), for models that read images. Best effort: a page that fails is skipped."""
+    if not pages:
+        return []
+    try:
+        import pypdfium2 as pdfium  # imported here: only needed for scanned PDFs
+        doc = pdfium.PdfDocument(data)
+    except Exception:
+        return []
+    out, total = [], 0
+    try:
+        for n in pages[:MAX_RENDERED_PAGES]:
+            try:
+                page = doc[n - 1]
+                w, h = page.get_size()
+                bm = page.render(scale=min(RENDER_EDGE / max(w, h, 1), 3.0), grayscale=True)
+                png = _png_gray(bm.width, bm.height, bm.stride, bytes(bm.buffer))
+            except Exception:
+                continue
+            if total + len(png) > MAX_RENDERED_BYTES or len(png) > MAX_IMAGE:
+                break
+            total += len(png)
+            out.append((n, png))
+    finally:
+        doc.close()
+    return out
+
+
+def _has_image(obj, depth: int = 0) -> bool:
+    """Whether a page (or a form it draws) places an image: what a scanned page is made of."""
+    try:
+        xobjects = (obj.get("/Resources") or {}).get_object().get("/XObject") or {}
+        for ref in xobjects.get_object().values():
+            x = ref.get_object()
+            if x.get("/Subtype") == "/Image" or (x.get("/Subtype") == "/Form" and depth < 2 and _has_image(x, depth + 1)):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _pdf_text(data: bytes) -> tuple[str, int, list[int]]:
+    """The text, page by page; the page count; and the pages with (almost) no text."""
     from pypdf import PdfReader  # imported here: only needed when a PDF arrives
 
     try:
@@ -145,16 +204,18 @@ def _pdf_text(data: bytes) -> tuple[str, int]:
         raise AttachmentError("This PDF couldn't be read. It may be damaged.")
     if pages > MAX_PDF_PAGES:
         raise AttachmentError(f"This PDF has {pages} pages; the limit is {MAX_PDF_PAGES}. Split it and attach the part you need.")
-    parts = []
+    parts, scanned = [], []
     for i, page in enumerate(reader.pages, 1):
         try:
             t = page.extract_text() or ""
         except Exception:
             t = ""
+        if len(t.strip()) < SCAN_TEXT and _has_image(page):
+            scanned.append(i)
         parts.append(f"--- Page {i} ---\n{t.strip()}")
         if sum(len(p) for p in parts) > MAX_CHARS:
             break
-    return "\n".join(parts), pages
+    return "\n".join(parts), pages, scanned
 
 
 def inspect(data: bytes, name: str) -> dict:
@@ -169,10 +230,11 @@ def inspect(data: bytes, name: str) -> dict:
     if len(data) > MAX_DOC:
         raise AttachmentError(f"Files can be up to {MAX_DOC // 1024 // 1024} MB.")
     if data[:1024].lstrip().startswith(b"%PDF-") or b"%PDF-" in data[:1024]:
-        text, pages = _pdf_text(data)
+        text, pages, scanned = _pdf_text(data)
         text = _cap(text)
-        return {"kind": "pdf", "mime": "application/pdf", "text": text, "pages": pages,
-                "cost": max(len(text), pages * PAGE_COST)}
+        renders = _render(data, scanned)
+        return {"kind": "pdf", "mime": "application/pdf", "text": text, "pages": pages, "renders": renders,
+                "cost": max(len(text) + len(renders) * IMAGE_COST, pages * PAGE_COST)}
     if data.startswith(b"PK\x03\x04"):
         try:
             z = zipfile.ZipFile(io.BytesIO(data))
@@ -220,6 +282,8 @@ def save(data: bytes, name: str, owner_id: int) -> dict:
           "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
           (aid, owner_id, name, info["mime"], info["kind"], len(data), data, info["text"], info["pages"],
            info["cost"], db.now()))
+    for page, png in info.get("renders") or []:
+        db.ex("INSERT INTO attachment_pages(attachment_id, page, data) VALUES(?,?,?)", (aid, page, png))
     return ref(db.one("SELECT * FROM attachments WHERE id=?", (aid,)))
 
 
@@ -229,6 +293,9 @@ def ref(row: dict) -> dict:
            "size": row["size"], "cost": row["cost"]}
     if row.get("pages"):
         out["pages"] = row["pages"]
+        scanned = db.one("SELECT count(*) AS n FROM attachment_pages WHERE attachment_id=?", (row["id"],))["n"]
+        if scanned:
+            out["scanned_pages"] = scanned
     return out
 
 
@@ -251,28 +318,37 @@ def claim(ids: list, owner_id: int, conversation_id: int) -> list[dict]:
 
 
 # ---------------------------------------------------------------- model input ----
-def _file_text(row: dict) -> str:
+def _file_text(row: dict, rendered: list[int] | None = None) -> str:
     label = {"pdf": "PDF", "document": "document", "text": "file"}.get(row["kind"], "file")
     body = row["text"] or ""
-    if row["kind"] == "pdf" and not re.sub(r"--- Page \d+ ---", "", body).strip():
-        body = ("[This PDF has no text layer (it is probably scanned), so only its page images hold the content. "
-                "This model connection receives PDFs as text; attach screenshots of the pages instead.]")
+    if rendered:
+        body += (f"\n[Page{'s' if len(rendered) > 1 else ''} {', '.join(map(str, rendered))} "
+                 f"{'have' if len(rendered) > 1 else 'has'} little or no text (scanned); "
+                 f"{'their images follow' if len(rendered) > 1 else 'its image follows'}, in order.]")
+    elif row["kind"] == "pdf" and not re.sub(r"--- Page \d+ ---", "", body).strip():
+        body = ("[This PDF has no text layer (it is probably scanned) and its pages couldn't be rendered. "
+                "Attach screenshots of the pages instead.]")
     return f'<file name="{html.escape(row["name"])}" type="{label}">\n{body}\n</file>'
 
 
-def expand(messages: list[dict], native_pdf: bool) -> list[dict]:
+def expand(messages: list[dict], native_pdf: bool, vision: bool = True) -> list[dict]:
     """Replace attachment references with blocks the model can read (Anthropic block shapes; the other
     providers' converters translate image blocks). Older files beyond the per-call size cap are named, not sent."""
     ids = [b["id"] for m in messages if isinstance(m.get("content"), list)
            for b in m["content"] if isinstance(b, dict) and b.get("type") == "attachment"]
     if not ids:
         return messages
-    rows = {r["id"]: r for r in db.q(
-        f"SELECT * FROM attachments WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))}  # nosec B608: placeholders only
+    marks = ",".join("?" * len(ids))
+    rows = {r["id"]: r for r in db.q(f"SELECT * FROM attachments WHERE id IN ({marks})", tuple(ids))}  # nosec B608: placeholders only
+    pages: dict[str, list[dict]] = {}
+    if vision and not native_pdf:
+        for p in db.q(f"SELECT * FROM attachment_pages WHERE attachment_id IN ({marks}) ORDER BY page", tuple(ids)):  # nosec B608
+            pages.setdefault(p["attachment_id"], []).append(p)
     budget, keep = MAX_MESSAGE_BYTES, set()
     for aid in reversed(ids):  # the newest files win
         r = rows.get(aid)
         size = r["size"] if r and (r["kind"] == "image" or (r["kind"] == "pdf" and native_pdf)) else 0
+        size += sum(len(p["data"]) for p in pages.get(aid, []))
         if r and size <= budget:
             budget -= size
             keep.add(aid)
@@ -300,7 +376,10 @@ def expand(messages: list[dict], native_pdf: bool) -> list[dict]:
                               "source": {"type": "base64", "media_type": "application/pdf",
                                          "data": base64.b64encode(r["data"]).decode()}})
             else:
-                files.append({"type": "text", "text": _file_text(r)})
+                rendered = pages.get(b["id"], [])
+                files.append({"type": "text", "text": _file_text(r, [p["page"] for p in rendered])})
+                files += [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                       "data": base64.b64encode(p["data"]).decode()}} for p in rendered]
         # Tool results must lead a user message; then the files, then the question (as Anthropic recommends).
         results = [b for b in rest if isinstance(b, dict) and b.get("type") == "tool_result"]
         out.append({**m, "content": results + files + [b for b in rest if b not in results]})

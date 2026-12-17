@@ -22,6 +22,12 @@ const P: Record<string, string> = {
   clip: "M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7",
   file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6m-6 4h6",
   x: "M6 6l12 12M18 6 6 18",
+  auto: "M13 3 5 13h6l-1 8 8-10h-6z",
+  eye: "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  ticket: "M4 6h16v4a2 2 0 0 0 0 4v4H4v-4a2 2 0 0 0 0-4zM10 6v12",
+  print: "M7 9V3h10v6M7 17H4V9h16v8h-3M7 14h10v7H7z",
+  compact: "M4 8h16M4 16h16M12 3v3m0 0-2-2m2 2 2-2M12 21v-3m0 0-2 2m2-2 2 2",
+  server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
 };
 
 export default function Icon({ name, size = 16, className }: { name: keyof typeof P | string; size?: number; className?: string }) {

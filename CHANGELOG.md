@@ -6,6 +6,41 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+### Added
+
+- **Several servers in one chat.** Attach up to 20 servers from the new **Servers** menu or with `/connect`. The
+  agent runs read-only checks on all of them at once, with each server's output under its name and an audit row
+  per server. A change on several servers needs one approval; *Allow every command on these servers* covers
+  each of them. `/detach` removes a server.
+- **Preview before you approve.** The **Preview** button on an approval card runs the command, or your edited
+  version, with `-WhatIf` on each target server and shows what it would change. On the server, Tether first parses
+  the command and refuses the preview, saying why, when any step could act for real: programs, cmdlets without
+  `-WhatIf`, .NET method calls, file redirection, or changes to `$WhatIfPreference`.
+- **Auto model.** An admin pairs a fast and a strong model under *Agent settings*. *Auto* starts quick questions
+  on the fast model and diagnosis or change work on the strong one. It switches to the strong model when a
+  command fails or is denied, after many steps, and before any change: if the fast model proposes one, its
+  reply is set aside and the strong model makes that step. If one model errors, the other answers.
+- **Long chats are compacted.** When a chat fills 70% of the model's context window (adjustable), the model
+  summarises the older part: the request, findings, changes made and how to roll them back, denials, and open
+  questions. The model then works from that summary and the recent messages. `/compact` does it on request. The
+  whole chat stays visible.
+- **Ticket box and ticket note.** Paste the ticket into a chat and the agent reads it as background. **Write ticket
+  note** produces a plain-text internal note for the PSA (findings, actions with times, rollback, follow-up,
+  time) from the chat and its audit log.
+- **Export to PDF.** **Export** opens a print layout of the chat (ticket, note, every command and its output) to
+  save as a PDF from the browser.
+- **Scanned PDFs.** Pages with an image and almost no text are rendered at upload and sent as page images (up to
+  20 per PDF) to providers that receive PDFs as text, Hatz included.
+
+### Changed
+
+- When you edit a command before approving it, the chat, the export and the ticket note show the command that
+  ran, and the agent is told that it was edited. Before, they showed the agent's original command.
+
+### Dependencies
+
+- Added `pypdfium2` to render scanned PDF pages. It ships its own PDFium build; no system packages are needed.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

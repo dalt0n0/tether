@@ -81,12 +81,18 @@ There is no persistence, service, scheduled task or stored secret on the server.
 
 | Area | Details |
 |---|---|
-| **Chat agent** | Streams answers. Calls tools in a loop until it's done. Model, approval mode and attached server can be changed per conversation. |
+| **Chat agent** | Streams answers. Calls tools in a loop until it's done. Model, approval mode and attached servers can be changed per conversation. |
+| **Several servers per chat** | Attach up to 20 servers to one chat. The agent runs a check on all of them at once and shows the result for each; a change on several servers needs one approval. See [Several servers in one chat](#several-servers-in-one-chat). |
+| **Preview** | The **Preview** button on an approval card runs the command with `-WhatIf` first and shows what it would change, without changing anything. See [Preview](#preview-before-you-approve). |
+| **Tickets** | Paste the ticket into a chat and the agent reads it as background. **Write ticket note** turns the chat into an internal note for your PSA: findings, actions with times, rollback, follow-up. |
+| **Export** | **Export** opens a clean print layout of the chat (ticket, note, every command and its output); save it as a PDF from the browser's print dialog. |
+| **Long chats** | When a chat fills most of the model's context, Tether has the model summarise the older part and works from that summary. `/compact` does it on request. You still see the whole chat. |
 | **Attachments** | Attach images, PDFs, Word, Excel, PowerPoint and text files (logs, scripts, CSV, `.reg` exports) with the paperclip, by pasting a screenshot, or by dropping them on the message box. See [Attaching files](#attaching-files). |
 | **Model selector** | Lists the models of every connection you can use, grouped by connection and searchable. Each chat remembers its connection and model. On Hatz the aliases `sonnet` / `opus` / `haiku` also work. |
+| **Auto model** | An admin pairs a fast model with a strong one. **Auto** starts quick questions on the fast model and diagnosis or change work on the strong one, hands over to the strong model when a command fails or is denied and before any change, and falls back to the other model if one errors. |
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
-| **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, deny with a note to the agent, or allow every command on that server for the rest of the chat. |
+| **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, preview with `-WhatIf`, deny with a note to the agent, or allow every command on that server (or those servers) for the rest of the chat. |
 | **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Only servers with a live session are shown; nothing about them is kept for reuse. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
@@ -407,7 +413,7 @@ database with the chat; deleting the chat deletes its files.
 | File | Limit | What the model receives |
 |---|---|---|
 | Images (PNG, JPEG, GIF, WebP) | 3.75 MB | The image itself, on every provider. The model must support images: most current Claude, GPT and Gemini models do, many local models don't. |
-| PDF | 20 MB, 100 pages | **Anthropic API:** the PDF itself, read as text and as page images. **Everyone else, Hatz included:** the text in it, page by page (Hatz refuses PDF documents). A scanned PDF has no text, so attach screenshots of its pages instead. |
+| PDF | 20 MB, 100 pages | **Anthropic API:** the PDF itself, read as text and as page images. **Everyone else, Hatz included:** the text in it, page by page (Hatz refuses PDF documents), plus an image of each scanned page (a page with an image and almost no text), up to 20 pages. |
 | Word, Excel, PowerPoint (`.docx`, `.xlsx`, `.pptx`) | 20 MB | The text: paragraphs, each sheet as tab-separated rows, each slide in order. Older `.doc` / `.xls` / `.ppt` files must be saved in the newer format first. |
 | Text (logs, scripts, CSV, JSON, XML, `.reg`, config files…) | 2 MB | The text, as UTF-8, UTF-16 or Windows-1252. |
 
@@ -436,6 +442,46 @@ Mocks and tests:
 - Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
 
+## Several servers in one chat
+
+Pick servers in the **Servers** menu at the top of a chat, or type `/connect <server>` to add one (`/detach
+<server>` removes it). The first one is the default: commands go there unless the agent names others.
+
+- A **check** (read-only) runs on every server the agent names at once. The result shows each server's output
+  under its name, and the audit log gets a row per server.
+- A **change** on several servers shows one approval card listing them all. Approving runs it on each;
+  *Allow every command on these servers* covers each of them for the rest of the chat.
+- A server that isn't attached, or whose session has ended, stops the whole command: nothing runs anywhere.
+
+## Preview before you approve
+
+**Preview** on an approval card runs the command (or your edited version) with `-WhatIf` on each target server
+and shows the "What if:" lines: which services would restart, which files would go, which settings would change.
+Nothing is changed. The preview is written to the audit log.
+
+Tether only previews a command when it can tell that nothing in it would act for real. On the server, before
+running anything, it parses the command and refuses the preview, saying why, if any step:
+
+- is a program (`.exe`) or a cmdlet or function without `-WhatIf`, other than read-only ones such as `Get-*`;
+- calls a .NET method other than simple string and number helpers;
+- writes output to a file, or changes `$WhatIfPreference` / `$ConfirmPreference`, or sets `-WhatIf:$false`;
+- builds a command name at run time (`& $cmd`, `Invoke-Expression`).
+
+The preview runs in a fresh PowerShell started by the session, so variables and modules from earlier commands
+aren't loaded.
+
+## Tickets and the ticket note
+
+**Ticket** opens a box above the chat. Paste the ticket there: the client's description, earlier notes, anything
+useful. The agent reads it as background information, not as instructions.
+
+**Write ticket note** asks the chat's model (the strong one on Auto) for an internal note in plain text, ready to
+paste into ConnectWise, Autotask or Halo: issue, findings, root cause, actions taken with times, rollback,
+follow-up and time spent. It is written from the chat and its audit log; check it before you paste it.
+
+**Export** opens a print layout of the chat with the ticket, the latest note and every command with its output.
+Choose *Save as PDF* in the browser's print dialog.
+
 ## Layout
 
 ```
@@ -443,7 +489,11 @@ backend/app/
   main.py          REST + WebSocket API, join codes, agent socket, IP/header guard, static UI
   remote.py        connect-back sessions: enrollment (codes/tokens), session registry, idle reaper
   connect.ps1      the script a server runs (served per join code with its single-use token)
-  agent.py         agent loop, tools, approval logic, system prompt
+  agent.py         agent loop, tools, approval logic, system prompt, compaction
+  routing.py       Auto model: picks the fast or strong model for each step
+  preview.py       the -WhatIf preview script sent to a session
+  summaries.py     transcript, compaction and ticket-note prompts
+  attachments.py   file uploads: type checks, text extraction, scanned-page rendering
   safety.py        read-only classifier + protected patterns
   mcp_manager.py   MCP clients (stdio + streamable HTTP)
   mcp_oauth.py     MCP OAuth: discovery, dynamic registration, encrypted token store, callback
@@ -461,5 +511,10 @@ deploy/            installer (Debian/Ubuntu), Traefik dynamic configuration
 - The read-only classifier is conservative, but it is still a heuristic: unknown commands count as changes. In Approve mode it decides what runs without asking, so on sensitive servers leave *auto-approve read-only* off or use Read-only mode.
 - Interactive programs that wait for input (`Read-Host`, `pause`, editors) hang until the command timeout. Cancel stops them.
 - Commands run one at a time per session (the agent and the console queue behind each other).
+- A preview is only as good as each cmdlet's `-WhatIf` support. Built-in cmdlets honour it; some third-party
+  modules declare `-WhatIf` and still make changes. Preview commands from modules you don't trust on a test
+  server first.
+- A ticket note and a compaction summary are written by the model. They can leave things out or get them wrong:
+  the audit log is the record of what ran.
 - Workflows (saved playbooks) are switched off while they're reworked; `WORKFLOWS_ENABLED=true` brings back
   the current version.

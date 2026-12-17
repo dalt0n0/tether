@@ -26,6 +26,39 @@ export interface Approval {
   can_always: boolean;
 }
 
+export interface PreviewState {
+  loading?: boolean;
+  command?: string;
+  error?: string;
+  results?: { host: string; available: boolean; reasons: string[]; output: string; ok?: boolean }[];
+}
+
+function PreviewPanel({ p, edited }: { p: PreviewState; edited: boolean }) {
+  if (p.loading) return <div className="preview loading"><span className="spin" /> Previewing with -WhatIf…</div>;
+  if (p.error) return <div className="preview"><div className="error small">{p.error}</div></div>;
+  const results = p.results || [];
+  return (
+    <div className="preview">
+      <div className="preview-head">
+        <Icon name="eye" size={14} /> Preview{edited ? " of the edited command" : ""}
+        <span className="muted small"> · run with -WhatIf in a fresh PowerShell on each server; nothing was changed</span>
+      </div>
+      {results.map((r) => (
+        <div key={r.host} className="preview-host">
+          {results.length > 1 && <div className="preview-name">{r.host}</div>}
+          {r.available ? <pre className="output">{r.output}</pre> : (
+            <div className="preview-none">
+              <span>No preview for this command:</span>
+              <ul>{r.reasons.map((x) => <li key={x}>{x}</li>)}</ul>
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="hint">Variables and modules from earlier steps aren't loaded in the preview, so commands that rely on them may show errors here that the real run won't.</div>
+    </div>
+  );
+}
+
 const LABEL: Record<string, string> = {
   remote_powershell: "PowerShell",
   list_hosts: "List servers",
@@ -52,16 +85,22 @@ export function nodeFor(t: ToolItem): { node: string; step: string } {
   return { node: m.risk === "write" ? "write" : "read", step: "" };
 }
 
-export function ApprovalCard({ a, onDecide, more = 0 }: { a: Approval; onDecide: (d: any) => void; more?: number }) {
+export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
+  a: Approval; onDecide: (d: any) => void; more?: number;
+  preview?: PreviewState; onPreview?: (command: string | undefined) => void;
+}) {
   const [editing, setEditing] = useState(false);
   const [cmd, setCmd] = useState(a.command);
   const [note, setNote] = useState("");
   const isShell = a.tool === "remote_powershell";
+  const several = isShell && a.target.includes(", ");
+  const edited = editing && cmd !== a.command;
   return (
     <div className="approval">
       <div className="approval-head">
         <span className="t">{a.critical ? "Protected command: your approval is required" : "Waiting for your approval"}</span>
         <span className="muted">{toolLabel(a.tool)}{a.target ? ` on ${a.target}` : ""}</span>
+        {several && <span className="pill">{a.target.split(", ").length} servers</span>}
         {isShell && <span className={"pill " + (a.risk === "write" ? "warn" : "green")}>{a.risk === "write" ? "may change state" : "read-only"}</span>}
         {more > 0 && <span className="queue">+{more} more waiting</span>}
       </div>
@@ -82,6 +121,7 @@ export function ApprovalCard({ a, onDecide, more = 0 }: { a: Approval; onDecide:
         <pre className="code">{a.command}</pre>
       )}
       <div className="why">Why it needs approval: {a.reason}</div>
+      {preview && <PreviewPanel p={preview} edited={!!preview.command && preview.command !== a.command} />}
       <div className="row gap wrap">
         <button className="btn approve" onClick={() => onDecide({ decision: "approve", edited_command: editing && cmd !== a.command ? cmd : undefined })}>
           {editing ? "Run edited command" : "Approve and run"}
@@ -91,9 +131,15 @@ export function ApprovalCard({ a, onDecide, more = 0 }: { a: Approval; onDecide:
             {editing ? "Cancel edit" : "Edit first"}
           </button>
         )}
+        {isShell && onPreview && (
+          <button className="btn" disabled={preview?.loading} onClick={() => onPreview(edited ? cmd : undefined)}
+            title="Run this with -WhatIf first: see what it would change, without changing anything">
+            <Icon name="eye" size={14} /> {preview?.results || preview?.error ? "Preview again" : "Preview"}
+          </button>
+        )}
         {a.can_always && (
           <button className="btn" onClick={() => onDecide({ decision: "always" })}>
-            Allow every {isShell ? `command on ${a.target}` : "call"} in this chat
+            Allow every {isShell ? (several ? "command on these servers" : `command on ${a.target}`) : "call"} in this chat
           </button>
         )}
         <span className="grow" />
@@ -114,8 +160,9 @@ export default function ToolCard({ t }: { t: ToolItem }) {
   if (t.name === "render_chart") return <Chart spec={t.input} />;
   const m = t.meta || {};
   const isShell = t.name === "remote_powershell";
-  const target = m.target || t.input?.host;
-  const line = isShell ? t.input?.command : t.name === "web_search" ? t.input?.query : t.name === "fetch_url" ? t.input?.url : JSON.stringify(t.input || {});
+  const target = m.target || t.input?.host || (Array.isArray(t.input?.hosts) ? t.input.hosts.join(", ") : undefined);
+  const command = m.command || t.input?.command; // an edited command is what ran
+  const line = isShell ? command : t.name === "web_search" ? t.input?.query : t.name === "fetch_url" ? t.input?.url : JSON.stringify(t.input || {});
   const state =
     t.status === "awaiting" ? <span className="warn">waiting for approval</span>
     : t.result === undefined ? <span className="ok">running</span>
@@ -136,7 +183,10 @@ export default function ToolCard({ t }: { t: ToolItem }) {
       {open && (
         <div className="tool-body">
           {isShell && t.input?.purpose && <div className="small muted">{t.input.purpose}</div>}
-          {isShell ? <pre className="code">{t.input?.command}</pre> : <pre className="code">{JSON.stringify(t.input, null, 2)}</pre>}
+          {isShell && m.command && m.command !== t.input?.command && <div className="small muted">Edited before it ran. The agent proposed:</div>}
+          {isShell && m.command && m.command !== t.input?.command && <pre className="code">{t.input?.command}</pre>}
+          {isShell && m.command && m.command !== t.input?.command && <div className="small muted">What ran:</div>}
+          {isShell ? <pre className="code">{command}</pre> : <pre className="code">{JSON.stringify(t.input, null, 2)}</pre>}
           {t.result !== undefined && <pre className={"output" + (t.is_error ? " err" : "")}>{t.result || "(no output)"}</pre>}
         </div>
       )}

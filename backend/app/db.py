@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS attachments (
   kind TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, text TEXT, pages INTEGER, cost INTEGER NOT NULL,
   created_at REAL);
 CREATE INDEX IF NOT EXISTS ix_attachments_conv ON attachments(conversation_id);
+CREATE TABLE IF NOT EXISTS attachment_pages (
+  attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE, page INTEGER NOT NULL, data BLOB NOT NULL,
+  PRIMARY KEY (attachment_id, page));
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, username TEXT, conversation_id INTEGER,
   host TEXT, tool TEXT NOT NULL, command TEXT, risk TEXT, decision TEXT NOT NULL,
@@ -99,6 +102,12 @@ MIGRATIONS = [
     ("mcp_servers", "owner_id", "INTEGER"),  # NULL = shared (admin-managed)
     ("usage", "user_id", "INTEGER"),
     ("usage", "provider", "TEXT"),
+    # Several servers per chat (JSON list of host ids); host_id stays the first of them, the default target.
+    ("conversations", "host_ids", "TEXT"),
+    # Compaction: a summary of the first summary_count messages stands in for them when the model is called.
+    ("conversations", "summary", "TEXT"),
+    ("conversations", "summary_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "ticket", "TEXT NOT NULL DEFAULT ''"),  # ticket details the engineer pasted
 ]
 
 
@@ -107,6 +116,9 @@ def _migrate(c: sqlite3.Connection) -> None:
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
+            if (table, col) == ("conversations", "host_ids"):
+                c.execute("UPDATE conversations SET host_ids = CASE WHEN host_id IS NULL THEN '[]' "
+                          "ELSE '[' || host_id || ']' END")
             if (table, col) == ("conversations", "owner_id"):
                 c.execute("UPDATE conversations SET owner_id=(SELECT id FROM users WHERE username=conversations.created_by)")
     for table in ("hosts", "mcp_servers"):

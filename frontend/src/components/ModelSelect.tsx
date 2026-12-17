@@ -18,7 +18,11 @@ export interface ConnectionModels {
   error: string;
 }
 
+export interface AutoInfo { id: string; fast: string; strong: string }
+export const AUTO = "tether:auto";
+
 let cache: ConnectionModels[] | null = null;
+let autoCache: AutoInfo | null = null;
 const LAST = "tether-last-model";
 
 /** The model and connection used most recently, for new chats. */
@@ -28,13 +32,16 @@ export function lastModel(): { model?: string; connection_id?: number } {
 
 export function useModels() {
   const [conns, setConns] = useState<ConnectionModels[]>(cache || []);
+  const [auto, setAuto] = useState<AutoInfo | null>(autoCache);
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(!!cache);
   const load = (refresh = false) =>
-    api<{ connections: ConnectionModels[] }>(`/api/models${refresh ? "?refresh=true" : ""}`)
+    api<{ connections: ConnectionModels[]; auto: AutoInfo | null }>(`/api/models${refresh ? "?refresh=true" : ""}`)
       .then((r) => {
         cache = r.connections;
+        autoCache = r.auto;
         setConns(r.connections);
+        setAuto(r.auto);
         setError("");
       })
       .catch((e) => setError(e.message))
@@ -42,7 +49,7 @@ export function useModels() {
   useEffect(() => {
     if (!cache) load();
   }, []);
-  return { conns, error, loaded, reload: () => load(true) };
+  return { conns, auto, error, loaded, reload: () => load(true) };
 }
 
 export function clearModelCache() {
@@ -51,12 +58,17 @@ export function clearModelCache() {
 
 const ALIASES = ["sonnet", "opus", "haiku"]; // Hatz resolves these to the newest Claude in each family
 
-export default function ModelSelect({ value, connectionId, onChange }: {
+export default function ModelSelect({ value, connectionId, onChange, sharedOnly = false, allowAuto = true }: {
   value: string;
   connectionId?: number | null;
   onChange: (model: string, connectionId: number | null) => void;
+  sharedOnly?: boolean; // admin settings that apply to everyone pick from shared connections
+  allowAuto?: boolean;
 }) {
-  const { conns, error, loaded, reload } = useModels();
+  const all = useModels();
+  const { error, loaded, reload } = all;
+  const conns = sharedOnly ? all.conns.filter((c) => c.shared) : all.conns;
+  const auto = allowAuto && !sharedOnly ? all.auto : null;
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const ref = useRef<HTMLDivElement>(null);
@@ -73,7 +85,8 @@ export default function ModelSelect({ value, connectionId, onChange }: {
     aliases: c.kind === "hatz" ? ALIASES.filter((a) => !ql || a.includes(ql)) : [],
     models: c.models.filter((m) => !ql || `${m.id} ${m.name} ${m.group}`.toLowerCase().includes(ql)),
   })), [conns, ql]);
-  const pick = (m: string, cid: number) => {
+  const isAuto = value === AUTO;
+  const pick = (m: string, cid: number | null) => {
     localStorage.setItem(LAST, JSON.stringify({ model: m, connection_id: cid }));
     onChange(m, cid);
     setOpen(false);
@@ -85,9 +98,11 @@ export default function ModelSelect({ value, connectionId, onChange }: {
   }
   return (
     <div className="dropdown" ref={ref}>
-      <button className="btn select" onClick={() => setOpen(!open)} title={active ? `Model, via ${active.label}` : "Model"}>
-        {current?.name || value}
-        {multi && active && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
+      <button className="btn select" onClick={() => setOpen(!open)}
+        title={isAuto ? (auto ? `Auto: ${auto.fast} for quick questions, ${auto.strong} for diagnosis and changes` : "Auto isn't set up any more: pick a model")
+          : active ? `Model, via ${active.label}` : "Model"}>
+        {isAuto ? <><Icon name="auto" size={13} /> Auto</> : current?.name || value}
+        {multi && active && !isAuto && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
       </button>
       {open && (
         <div className="menu wide">
@@ -99,6 +114,12 @@ export default function ModelSelect({ value, connectionId, onChange }: {
             }} />
           {error && <div className="error small">{error}</div>}
           <div className="menu-scroll">
+            {auto && (!ql || "auto".includes(ql)) && (
+              <div className={"menu-item auto-item" + (isAuto ? " sel" : "")} onClick={() => pick(AUTO, null)}>
+                <div><Icon name="auto" size={13} /> Auto</div>
+                <div className="muted small">{auto.fast} for quick questions; {auto.strong} for diagnosis, failures and changes</div>
+              </div>
+            )}
             {filtered.map((c) => (
               <div key={c.id}>
                 {multi && <div className="menu-conn">{c.label}<span className="muted"> · {c.kind_label}</span></div>}

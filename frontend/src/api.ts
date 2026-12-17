@@ -82,8 +82,12 @@ export interface Conversation {
   created_by?: string | null;
   model: string;
   mode: Mode;
-  host_id: number | null;
+  host_id: number | null; // the first attached server
   host_name?: string | null;
+  host_ids?: number[];
+  host_names?: string[];
+  ticket?: string;
+  summary_count?: number;
   web_search?: number | boolean;
   connection_id?: number | null;
   owner?: string | null;

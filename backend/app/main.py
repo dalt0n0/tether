@@ -18,8 +18,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, attachments, db, mcp_oauth, providers, sso, workflows
-from .agent import DEFAULTS, MODES, _is_private_url, cfg, runners
+from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, workflows
+from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, runners
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
@@ -567,7 +567,11 @@ async def models(refresh: bool = False, user=User):
                               if c["owner_id"] == user["id"] or has_role(user, "admin")
                               else "This connection isn't answering. Ask an admin to check it.")
         out.append(entry)
-    return {"connections": out, "default": cfg("default_model"), "mode": providers.policy()["mode"]}
+    pair = routing.config(cfg)
+    usable = {c["id"] for c in providers.usable_connections(user["id"])}
+    auto = ({"id": routing.AUTO, "fast": pair["fast"]["model"], "strong": pair["strong"]["model"]}
+            if pair and all(v["connection_id"] in usable for v in pair.values()) else None)
+    return {"connections": out, "default": cfg("default_model"), "mode": providers.policy()["mode"], "auto": auto}
 
 
 # -------------------------------------------------------------------- settings ----
@@ -579,9 +583,32 @@ def get_settings(user=Admin):
     return {k: cfg(k) for k in SETTING_KEYS}
 
 
+def _check_setting(k: str, v: Any) -> Any:
+    if k == "auto_models" and v is not None:
+        shared = {c["id"] for c in db.q("SELECT id FROM provider_connections WHERE owner_id IS NULL")}
+        if not isinstance(v, dict):
+            raise HTTPException(400, "auto_models must be an object")
+        for tier in ("fast", "strong"):
+            spec = v.get(tier)
+            if not (isinstance(spec, dict) and isinstance(spec.get("model"), str) and spec["model"].strip()
+                    and spec.get("connection_id") in shared):
+                raise HTTPException(400, f"Pick the {tier} model from a shared connection")
+        return {t: {"connection_id": v[t]["connection_id"], "model": v[t]["model"].strip()[:200]} for t in ("fast", "strong")}
+    if k == "compact_at":
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "compact_at must be a number")
+        if not 0.3 <= f <= 0.95:
+            raise HTTPException(400, "compact_at must be between 0.3 and 0.95")
+        return f
+    return v
+
+
 @app.put("/api/settings")
 def put_settings(body: dict[str, Any], user=Admin):
     changed = [k for k in body if k in SETTING_KEYS]
+    body = {k: _check_setting(k, body[k]) for k in changed}
     for k in changed:
         db.set_setting(k, body[k])
     if changed:
@@ -1250,28 +1277,49 @@ class ConvIn(BaseModel):
     model: str | None = None
     mode: str | None = None
     host_id: int | None = None
+    host_ids: list[int] | None = None  # several servers; the first is the default target
+    ticket: str | None = None  # ticket details pasted by the engineer
     web_search: bool | None = None
     connection_id: int | None = None
+
+
+MAX_ATTACHED_HOSTS = 20
+MAX_TICKET = 20_000
 
 
 def _check_conv_refs(fields: dict, user: dict) -> None:
     if fields.get("mode") and fields["mode"] not in MODES:
         raise HTTPException(400, "bad mode")
-    if fields.get("host_id") and not db.one("SELECT id FROM hosts WHERE id=? AND owner_id=?", (fields["host_id"], user["id"])):
-        raise HTTPException(400, "You can only attach your own servers")
+    ids = list(fields.get("host_ids") or []) + ([fields["host_id"]] if fields.get("host_id") else [])
+    if len(set(ids)) > MAX_ATTACHED_HOSTS:
+        raise HTTPException(400, f"A chat can have up to {MAX_ATTACHED_HOSTS} servers attached")
+    for hid in set(ids):
+        if not db.one("SELECT id FROM hosts WHERE id=? AND owner_id=?", (hid, user["id"])):
+            raise HTTPException(400, "You can only attach your own servers")
     if fields.get("connection_id") and fields["connection_id"] not in {c["id"] for c in providers.usable_connections(user["id"])}:
         raise HTTPException(400, "That model connection isn't available to you")
 
 
 def _new_conversation(title: str | None, model: str | None, mode: str | None, host_id: int | None,
-                      user: dict, connection_id: int | None = None) -> int:
-    _check_conv_refs({"mode": mode, "host_id": host_id, "connection_id": connection_id}, user)
-    host = db.one("SELECT * FROM hosts WHERE id=?", (host_id,)) if host_id else None
-    return db.ex("INSERT INTO conversations(title,model,mode,host_id,created_at,updated_at,created_by,owner_id,connection_id) "
-                 "VALUES(?,?,?,?,?,?,?,?,?)",
+                      user: dict, connection_id: int | None = None, host_ids: list[int] | None = None) -> int:
+    _check_conv_refs({"mode": mode, "host_id": host_id, "host_ids": host_ids, "connection_id": connection_id}, user)
+    ids = list(dict.fromkeys(host_ids or ([host_id] if host_id else [])))
+    host = db.one("SELECT * FROM hosts WHERE id=?", (ids[0],)) if ids else None
+    return db.ex("INSERT INTO conversations(title,model,mode,host_id,host_ids,created_at,updated_at,created_by,owner_id,connection_id) "
+                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
                  (title or "New conversation", model or cfg("default_model"),
-                  mode or (host or {}).get("default_mode") or "approve", host_id, db.now(), db.now(),
-                  user["username"], user["id"], connection_id))
+                  mode or (host or {}).get("default_mode") or "approve", ids[0] if ids else None, json.dumps(ids),
+                  db.now(), db.now(), user["username"], user["id"], connection_id))
+
+
+def _conv_out(c: dict | None) -> dict | None:
+    """A conversation for the browser: the attached servers as a list, with their names."""
+    if c is None:
+        return None
+    ids = conv_host_ids(c)
+    names = {h["id"]: h["name"] for h in db.q(
+        f"SELECT id, name FROM hosts WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))} if ids else {}  # nosec B608
+    return {**c, "host_ids": ids, "host_names": [names[i] for i in ids if i in names]}
 
 
 def _may_read(c: dict, user: dict) -> bool:
@@ -1292,15 +1340,15 @@ def list_conversations(all: bool = False, owner: int | None = None, user=User):
     for r in rows:
         r["running"] = runners.runners.get(r["id"]).running if r["id"] in runners.runners else False
         r["mine"] = r["owner_id"] == user["id"]
-    return rows
+    return [_conv_out(r) for r in rows]
 
 
 @app.post("/api/conversations")
 def create_conversation(body: ConvIn, user=Operator):
-    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user, body.connection_id)
+    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user, body.connection_id, body.host_ids)
     if body.web_search:
         db.ex("UPDATE conversations SET web_search=1 WHERE id=?", (cid,))
-    return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    return _conv_out(db.one("SELECT * FROM conversations WHERE id=?", (cid,)))
 
 
 @app.get("/api/conversations/{cid}")
@@ -1313,7 +1361,7 @@ def get_conversation(cid: int, user=User):
     for m in msgs:
         m["content"] = json.loads(m["content"])
         m["meta"] = json.loads(m["meta"] or "{}")
-    return {**c, "mine": c["owner_id"] == user["id"], "messages": msgs}
+    return {**_conv_out(c), "mine": c["owner_id"] == user["id"], "messages": msgs}
 
 
 def _own_conversation(cid: int, user: dict) -> dict:
@@ -1328,22 +1376,37 @@ def patch_conversation(cid: int, body: ConvIn, user=Operator):
     _own_conversation(cid, user)
     # host_id / connection_id may be cleared (null); the others are NOT NULL columns, so null means "unchanged".
     fields = {k: v for k, v in body.model_dump(exclude_unset=True).items()
-              if v is not None or k in ("host_id", "connection_id")}
+              if v is not None or k in ("host_id", "host_ids", "connection_id")}
     if "mode" in fields and fields["mode"] not in MODES:
         raise HTTPException(400, "bad mode")
     if "title" in fields:
         fields["title"] = fields["title"].strip()[:200] or "New conversation"
     if "model" in fields:
         fields["model"] = fields["model"].strip()[:200] or cfg("default_model")
+    if "ticket" in fields:
+        if len(fields["ticket"]) > MAX_TICKET:
+            raise HTTPException(400, f"Ticket text is limited to {MAX_TICKET:,} characters")
+        fields["ticket"] = fields["ticket"].strip()
     _check_conv_refs(fields, user)
+    # host_ids is the list; host_id stays its first entry. Setting host_id alone (the /connect command, older
+    # clients) replaces the list with that one server.
+    if "host_ids" in fields:
+        ids = list(dict.fromkeys(fields["host_ids"] or []))
+        fields["host_ids"], fields["host_id"] = ids, (ids[0] if ids else None)
+    elif "host_id" in fields:
+        fields["host_ids"] = [fields["host_id"]] if fields["host_id"] else []
+    if "host_ids" in fields:
+        fields["host_ids"] = json.dumps(fields["host_ids"])
     if "web_search" in fields:
         fields["web_search"] = 1 if fields["web_search"] else 0
     for k, v in fields.items():
         db.ex(f"UPDATE conversations SET {k}=? WHERE id=?", (v, cid))  # k is from a fixed model
+    out = _conv_out(db.one("SELECT * FROM conversations WHERE id=?", (cid,)))
     r = runners.runners.get(cid)
     if r:
-        r.emit({"type": "conversation_updated", **fields})
-    return db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+        r.emit({"type": "conversation_updated", **{k: out[k] for k in fields if k in out},
+                **({"host_names": out["host_names"]} if "host_ids" in fields else {})})
+    return out
 
 
 @app.delete("/api/conversations/{cid}")
@@ -1363,6 +1426,47 @@ async def delete_conversation(cid: int, user=Operator):
     db.ex("INSERT INTO audit(ts,username,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?)",
           (db.now(), user["username"], "chats", f"deleted chat {cid} \"{(c['title'] or '')[:70]}\"{whose}", "user", 1, 0))
     return {"ok": True}
+
+
+_background: set[asyncio.Task] = set()  # previews run beside the socket loop; keep a reference until done
+
+
+@app.post("/api/conversations/{cid}/ticket-note")
+async def ticket_note(cid: int, user=Operator):
+    """A PSA-ready internal note of what was done in this chat, written by the chat's model (the strong one on
+    Auto) from the conversation and its command log. Its owner or an admin may ask for it."""
+    c = db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    if not c or not _may_read(c, user):
+        raise HTTPException(404)
+    rows = db.q("SELECT role, content, meta, created_at FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
+    if not rows:
+        raise HTTPException(400, "Nothing has happened in this chat yet")
+    msgs = [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+    metas: dict = {}
+    for r in rows:
+        metas.update(json.loads(r["meta"] or "{}").get("tools") or {})
+    log_rows = db.q("SELECT ts, host, tool, command, decision, ok FROM audit WHERE conversation_id=? ORDER BY id", (cid,))
+    runner = runners.get(cid)
+    try:
+        conn, model = runner.model_for(c, "strong" if routing.is_auto(c) else None)
+    except providers.ProviderError as e:
+        raise HTTPException(400, str(e))
+    budget = providers.context_window(conn, model) * 3
+    text = summaries.fit(summaries.transcript(msgs, metas), int(budget * 0.5))
+    if c.get("summary") and c.get("summary_count"):
+        text = f"EARLIER SUMMARY: {c['summary']}\n\n" + text
+    prompt = summaries.note_prompt(c, text, log_rows, rows[0]["created_at"], rows[-1]["created_at"])
+    try:
+        reply = await providers.complete(conn, model, summaries.NOTE_SYSTEM,
+                                         [{"role": "user", "content": [{"type": "text", "text": prompt}]}], [], 3000,
+                                         providers.Hooks())
+    except Exception as e:
+        log.warning("Ticket note for chat %s failed: %s: %s", cid, type(e).__name__, e)
+        raise HTTPException(502, "The model didn't answer. Try again, or pick another model for this chat.")
+    db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens,user_id,provider) VALUES(?,?,?,?,?,?,?)",
+          (db.now(), cid, model, reply.input_tokens, reply.output_tokens, user["id"], conn["kind"]))
+    note = "".join(b.get("text", "") for b in reply.content if b.get("type") == "text").strip()
+    return {"note": note, "model": model}
 
 
 # ---------------------------------------------------------------------- attachments ----
@@ -1453,7 +1557,7 @@ async def ws_conversation(ws: WebSocket, cid: int):
             owner = conv["owner_id"] == user["id"]
             t = msg.get("type")
             try:
-                if t in ("user_message", "approval", "stop") and not (owner and has_role(user, "operator")):
+                if t in ("user_message", "approval", "stop", "preview", "compact") and not (owner and has_role(user, "operator")):
                     await ws.send_json({"type": "error", "message": "Only the person who started this chat can use it."})
                     continue
                 files = msg.get("attachments") or []
@@ -1479,6 +1583,16 @@ async def ws_conversation(ws: WebSocket, cid: int):
                         "by": user["username"]})
                 elif t == "stop":
                     await runner.stop()
+                elif t == "compact":
+                    task = asyncio.create_task(runner.compact())
+                    _background.add(task)
+                    task.add_done_callback(_background.discard)
+                elif t == "preview" and isinstance(msg.get("approval_id"), str):
+                    cmd = msg.get("command")
+                    task = asyncio.create_task(runner.preview(msg["approval_id"], cmd if isinstance(cmd, str) else None,
+                                                              user["username"]))
+                    _background.add(task)
+                    task.add_done_callback(_background.discard)
             except Exception as e:
                 await ws.send_json({"type": "error", "message": str(e)})
     except WebSocketDisconnect:
