@@ -503,13 +503,13 @@ html.print-page, html.print-page body, html.print-page #root { background: #fff;
 .print-pre { margin: 0; font: 11.5px/17px var(--mono); white-space: pre-wrap; word-break: break-word; color: #1b2228; }
 .p-msg { margin: 0 0 12px; }
 .p-who { font-weight: 650; font-size: 12px; color: #5d6b76; margin-bottom: 2px; }
-.p-user .p-text { white-space: pre-wrap; background: #f3f5f6; border-left: 3px solid #1f6f5d; padding: 6px 10px; }
+.p-user .p-text { white-space: pre-wrap; background: #eef4f2; border-radius: 4px; padding: 6px 10px; }
 .p-md p { margin: 0 0 8px; } .p-md pre { background: #f3f5f6; padding: 8px; white-space: pre-wrap; }
 .p-md code { background: #f3f5f6; border-color: #d5dbdf; color: #1b2228; }
 .p-md table { border-collapse: collapse; } .p-md th, .p-md td { border: 1px solid #d5dbdf; padding: 3px 8px; }
 .p-file { font-size: 12px; color: #5d6b76; margin: 0 0 8px; }
-.p-tool { border: 1px solid #d5dbdf; border-left: 3px solid #5d6b76; border-radius: 4px; padding: 8px 12px; margin: 0 0 12px; break-inside: avoid-page; }
-.p-tool.p-err { border-left-color: #c0392b; }
+.p-tool { border: 1px solid #d5dbdf; border-radius: 4px; padding: 8px 12px; margin: 0 0 12px; break-inside: avoid-page; }
+.p-tool.p-err { border-color: #e3b5af; }
 .p-tool-head { font-size: 12.5px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
 .p-tag { font-size: 11px; border: 1px solid #d5dbdf; border-radius: 3px; padding: 0 5px; color: #5d6b76; }
 .p-tag.p-bad { color: #c0392b; border-color: #e3b5af; }
