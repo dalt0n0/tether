@@ -17,7 +17,8 @@ def _bool(name: str, default: bool) -> bool:
 class Settings:
     hatz_api_key: str = field(default_factory=lambda: os.environ.get("HATZ_API_KEY", ""))
     hatz_base_url: str = field(default_factory=lambda: os.environ.get("HATZ_BASE_URL", "https://ai.hatz.ai/v1").rstrip("/"))
-    default_model: str = field(default_factory=lambda: os.environ.get("DEFAULT_MODEL", "sonnet"))
+    # Optional; normally an admin picks the default under Agent settings. Empty: the first model of the first connection.
+    default_model: str = field(default_factory=lambda: os.environ.get("DEFAULT_MODEL", ""))
     max_tokens: int = field(default_factory=lambda: int(os.environ.get("MAX_TOKENS", "8192")))
     secret_key: str = field(default_factory=lambda: os.environ.get("SECRET_KEY", ""))
     admin_username: str = field(default_factory=lambda: os.environ.get("ADMIN_USERNAME", "admin"))

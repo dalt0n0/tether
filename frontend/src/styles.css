@@ -454,7 +454,7 @@ label.check-item { flex-direction: row; align-items: center; gap: 8px; margin: 0
 .small-pill { height: 18px; font-size: 10.5px; color: var(--ink-3); }
 .menu-note { padding: 6px 8px; }
 .menu-foot.muted { line-height: 17px; padding: 6px 8px 2px; }
-.auto-item { border-bottom: 1px solid var(--rule); border-radius: var(--r) var(--r) 0 0; margin-bottom: 4px; padding-bottom: 8px; }
+.auto-block { border-bottom: 1px solid var(--rule); margin-bottom: 4px; padding-bottom: 4px; }
 .auto-item > div:first-child, .chat-head .btn.select svg:first-child { display: inline-flex; vertical-align: -2px; }
 .auto-item svg { color: var(--teal); }
 

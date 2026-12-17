@@ -20,14 +20,20 @@ export interface ConnectionModels {
 
 export interface AutoInfo { id: string; fast: string; strong: string }
 export const AUTO = "tether:auto";
+export const AUTO_LABEL = "Tether Auto"; // not a provider's own "auto" model (Hatz lists one): Tether's fast/strong switch
 
 let cache: ConnectionModels[] | null = null;
 let autoCache: AutoInfo | null = null;
 const LAST = "tether-last-model";
 
+const RETIRED = ["sonnet", "opus", "haiku"]; // Hatz aliases offered by older versions: no longer picked by default
+
 /** The model and connection used most recently, for new chats. */
 export function lastModel(): { model?: string; connection_id?: number } {
-  try { return JSON.parse(localStorage.getItem(LAST) || "{}"); } catch { return {}; }
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST) || "{}");
+    return RETIRED.includes(v.model) ? {} : v;
+  } catch { return {}; }
 }
 
 export function useModels() {
@@ -56,8 +62,6 @@ export function clearModelCache() {
   cache = null;
 }
 
-const ALIASES = ["sonnet", "opus", "haiku"]; // Hatz resolves these to the newest Claude in each family
-
 export default function ModelSelect({ value, connectionId, onChange, sharedOnly = false, allowAuto = true }: {
   value: string;
   connectionId?: number | null;
@@ -68,7 +72,7 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
   const all = useModels();
   const { error, loaded, reload } = all;
   const conns = sharedOnly ? all.conns.filter((c) => c.shared) : all.conns;
-  const auto = allowAuto && !sharedOnly ? all.auto : null;
+  const auto = allowAuto ? all.auto : null;
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const ref = useRef<HTMLDivElement>(null);
@@ -82,7 +86,6 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
   const current = active?.models.find((m) => m.id === value);
   const filtered = useMemo(() => conns.map((c) => ({
     ...c,
-    aliases: c.kind === "hatz" ? ALIASES.filter((a) => !ql || a.includes(ql)) : [],
     models: c.models.filter((m) => !ql || `${m.id} ${m.name} ${m.group}`.toLowerCase().includes(ql)),
   })), [conns, ql]);
   const isAuto = value === AUTO;
@@ -99,9 +102,9 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
   return (
     <div className="dropdown" ref={ref}>
       <button className="btn select" onClick={() => setOpen(!open)}
-        title={isAuto ? (auto ? `Auto: ${auto.fast} for quick questions, ${auto.strong} for diagnosis and changes` : "Auto isn't set up any more: pick a model")
+        title={isAuto ? (auto ? `${AUTO_LABEL}: Tether switches between ${auto.fast} for quick questions and ${auto.strong} for diagnosis and changes` : `${AUTO_LABEL} isn't set up any more: pick a model`)
           : active ? `Model, via ${active.label}` : "Model"}>
-        {isAuto ? <><Icon name="auto" size={13} /> Auto</> : current?.name || value}
+        {isAuto ? <><Icon name="auto" size={13} /> {AUTO_LABEL}</> : current?.name || value || "Pick a model"}
         {multi && active && !isAuto && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
       </button>
       {open && (
@@ -114,22 +117,19 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
             }} />
           {error && <div className="error small">{error}</div>}
           <div className="menu-scroll">
-            {auto && (!ql || "auto".includes(ql)) && (
-              <div className={"menu-item auto-item" + (isAuto ? " sel" : "")} onClick={() => pick(AUTO, null)}>
-                <div><Icon name="auto" size={13} /> Auto</div>
-                <div className="muted small">{auto.fast} for quick questions; {auto.strong} for diagnosis, failures and changes</div>
+            {auto && (!ql || "tether auto".includes(ql)) && (
+              <div className="auto-block">
+                <div className="menu-conn">Tether<span className="muted"> · switches models for you</span></div>
+                <div className={"menu-item auto-item" + (isAuto ? " sel" : "")} onClick={() => pick(AUTO, null)}>
+                  <div><Icon name="auto" size={13} /> {AUTO_LABEL}</div>
+                  <div className="muted small">{auto.fast} for quick questions; {auto.strong} for diagnosis, failures and changes</div>
+                </div>
               </div>
             )}
             {filtered.map((c) => (
               <div key={c.id}>
                 {multi && <div className="menu-conn">{c.label}<span className="muted"> · {c.kind_label}</span></div>}
                 {c.error && <div className="error small">{c.error}</div>}
-                {c.aliases.length > 0 && <>
-                  <div className="menu-group">Aliases (newest Claude in each family)</div>
-                  {c.aliases.map((a) => (
-                    <div key={a} className={"menu-item" + (a === value && c.id === active?.id ? " sel" : "")} onClick={() => pick(a, c.id)}>{a}</div>
-                  ))}
-                </>}
                 {Object.entries(c.models.reduce<Record<string, ModelInfo[]>>((g, m) => ((g[m.group || "Other"] ||= []).push(m), g), {}))
                   .map(([group, ms]) => (
                     <div key={group}>

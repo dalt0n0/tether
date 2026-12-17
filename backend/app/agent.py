@@ -35,6 +35,7 @@ DEFAULTS = {
     "command_timeout": 300,
     "system_prompt_extra": "",
     "default_model": None,
+    "default_connection_id": None,  # the connection the default model is on
     "auto_models": None,  # {"fast": {"connection_id", "model"}, "strong": {...}}: what the Auto model picks between
     "compact_at": 0.7,  # compact a chat once it fills this share of the model's context window
 }
@@ -551,15 +552,18 @@ class ConversationRunner:
     def model_for(self, conv: dict, tier: str | None = None) -> tuple[dict, str]:
         """The connection and model a call uses: the chat's own, or for Auto the fast or strong one."""
         if not routing.is_auto(conv):
-            return providers.resolve(conv.get("connection_id"), conv["owner_id"]), conv["model"]
+            conn = providers.resolve(conv.get("connection_id"), conv["owner_id"])
+            if not conv["model"]:
+                raise providers.ProviderError("This chat has no model yet. Pick one in the Model menu at the top.")
+            return conn, conv["model"]
         pair = routing.config(cfg)
         if not pair:
-            raise providers.ProviderError("Auto isn't set up. An admin picks its fast and strong models under "
+            raise providers.ProviderError("Tether Auto isn't set up. An admin picks its fast and strong models under "
                                           "Admin > Agent settings; until then, pick a model for this chat.")
         spec = pair[tier or self.tier]
         conn = providers.resolve(spec["connection_id"], conv["owner_id"])
         if conn["id"] != spec["connection_id"]:
-            raise providers.ProviderError("The connection Auto uses isn't available to you. Pick a model for this chat.")
+            raise providers.ProviderError("The connection Tether Auto uses isn't available to you. Pick a model for this chat.")
         return conn, spec["model"]
 
     def _escalate(self, why: str) -> None:
@@ -570,7 +574,7 @@ class ConversationRunner:
             model = self.model_for(self.conv())[1]
         except providers.ProviderError:
             model = "the strong model"
-        self.emit({"type": "notice", "text": f"Auto: switching to {model} because {why}."})
+        self.emit({"type": "notice", "text": f"Tether Auto: switching to {model} because {why}."})
 
     def _is_change(self, conv: dict, call: ToolCall) -> bool:
         try:
@@ -609,7 +613,7 @@ class ConversationRunner:
                 if n + 1 >= len(tries) or hooks.streamed:
                     raise
                 self.emit({"type": "discard_live"})
-                self.emit({"type": "notice", "text": f"Auto: {model} failed ({type(e).__name__}); trying the other model."})
+                self.emit({"type": "notice", "text": f"Tether Auto: {model} failed ({type(e).__name__}); trying the other model."})
                 continue
             self._record_usage(conn, model, reply, conv)
             return reply, model

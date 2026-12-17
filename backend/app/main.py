@@ -571,7 +571,7 @@ async def models(refresh: bool = False, user=User):
     usable = {c["id"] for c in providers.usable_connections(user["id"])}
     auto = ({"id": routing.AUTO, "fast": pair["fast"]["model"], "strong": pair["strong"]["model"]}
             if pair and all(v["connection_id"] in usable for v in pair.values()) else None)
-    return {"connections": out, "default": cfg("default_model"), "mode": providers.policy()["mode"], "auto": auto}
+    return {"connections": out, "default": cfg("default_model"), "default_connection_id": cfg("default_connection_id"), "mode": providers.policy()["mode"], "auto": auto}
 
 
 # -------------------------------------------------------------------- settings ----
@@ -594,6 +594,10 @@ def _check_setting(k: str, v: Any) -> Any:
                     and spec.get("connection_id") in shared):
                 raise HTTPException(400, f"Pick the {tier} model from a shared connection")
         return {t: {"connection_id": v[t]["connection_id"], "model": v[t]["model"].strip()[:200]} for t in ("fast", "strong")}
+    if k == "default_connection_id" and v is not None:
+        if not db.one("SELECT id FROM provider_connections WHERE id=? AND owner_id IS NULL", (v,)):
+            raise HTTPException(400, "The default model must come from a shared connection")
+        return v
     if k == "compact_at":
         try:
             f = float(v)
@@ -1257,7 +1261,7 @@ class RunWorkflowIn(BaseModel):
 
 
 @app.post("/api/workflows/{wid}/run")
-def run_workflow(wid: int, body: RunWorkflowIn, user=Operator, _wf=WorkflowsOn):
+async def run_workflow(wid: int, body: RunWorkflowIn, user=Operator, _wf=WorkflowsOn):
     wf = db.one("SELECT * FROM workflows WHERE id=?", (wid,))
     if not wf:
         raise HTTPException(404)
@@ -1266,7 +1270,8 @@ def run_workflow(wid: int, body: RunWorkflowIn, user=Operator, _wf=WorkflowsOn):
     host = db.one("SELECT * FROM hosts WHERE id=?", (body.host_id,)) if body.host_id else None
     mode = body.mode or wf["default_mode"] or (host or {}).get("default_mode") or "approve"
     title = f"{wf['name']}" + (f" · {host['name']}" if host else "")
-    cid = _new_conversation(title, body.model, mode, body.host_id, user)
+    model, conn_id = (body.model, None) if body.model else await _default_choice(user)
+    cid = _new_conversation(title, model, mode, body.host_id, user, conn_id)
     runners.get(cid).submit(workflows.render(wf, body.args), user["username"])
     return {"conversation_id": cid}
 
@@ -1300,6 +1305,41 @@ def _check_conv_refs(fields: dict, user: dict) -> None:
         raise HTTPException(400, "That model connection isn't available to you")
 
 
+async def _default_choice(user: dict, only: int | None = None) -> tuple[str, int | None]:
+    """The model and connection a new chat starts on: the admin's default where this person can use it, else the
+    first model of the first connection they can use. With only, a model on that connection."""
+    rows = providers.usable_connections(user["id"])
+    if only is not None:
+        rows = [c for c in rows if c["id"] == only]
+        if not rows:
+            raise HTTPException(400, "That model connection isn't available to you")
+    usable = {c["id"]: c for c in rows}
+    model, conn_id = cfg("default_model") or "", cfg("default_connection_id")
+    if model == routing.AUTO and only is None:
+        pair = routing.config(cfg)
+        if pair and all(v["connection_id"] in usable for v in pair.values()):
+            return model, None
+    elif model and model != routing.AUTO:
+        # The default's own connection first; a default saved without one is looked for in each connection's list.
+        for c in sorted(rows, key=lambda c: c["id"] != conn_id):
+            try:
+                if any(m["id"] == model for m in await providers.list_models(c)):
+                    return model, c["id"]
+            except Exception:
+                if c["id"] == conn_id:
+                    return model, conn_id  # its provider isn't answering right now; keep the admin's choice
+    for c in rows:
+        try:
+            ms = await providers.list_models(c)
+        except Exception:
+            continue
+        if ms:
+            return ms[0]["id"], c["id"]
+    if only is not None:
+        return ("" if model == routing.AUTO else model), only
+    return model, conn_id if conn_id in usable else None
+
+
 def _new_conversation(title: str | None, model: str | None, mode: str | None, host_id: int | None,
                       user: dict, connection_id: int | None = None, host_ids: list[int] | None = None) -> int:
     _check_conv_refs({"mode": mode, "host_id": host_id, "host_ids": host_ids, "connection_id": connection_id}, user)
@@ -1307,7 +1347,7 @@ def _new_conversation(title: str | None, model: str | None, mode: str | None, ho
     host = db.one("SELECT * FROM hosts WHERE id=?", (ids[0],)) if ids else None
     return db.ex("INSERT INTO conversations(title,model,mode,host_id,host_ids,created_at,updated_at,created_by,owner_id,connection_id) "
                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                 (title or "New conversation", model or cfg("default_model"),
+                 (title or "New conversation", model or "",
                   mode or (host or {}).get("default_mode") or "approve", ids[0] if ids else None, json.dumps(ids),
                   db.now(), db.now(), user["username"], user["id"], connection_id))
 
@@ -1344,8 +1384,9 @@ def list_conversations(all: bool = False, owner: int | None = None, user=User):
 
 
 @app.post("/api/conversations")
-def create_conversation(body: ConvIn, user=Operator):
-    cid = _new_conversation(body.title, body.model, body.mode, body.host_id, user, body.connection_id, body.host_ids)
+async def create_conversation(body: ConvIn, user=Operator):
+    model, conn_id = (body.model, body.connection_id) if body.model else await _default_choice(user, body.connection_id)
+    cid = _new_conversation(body.title, model, body.mode, body.host_id, user, conn_id, body.host_ids)
     if body.web_search:
         db.ex("UPDATE conversations SET web_search=1 WHERE id=?", (cid,))
     return _conv_out(db.one("SELECT * FROM conversations WHERE id=?", (cid,)))
@@ -1382,7 +1423,9 @@ def patch_conversation(cid: int, body: ConvIn, user=Operator):
     if "title" in fields:
         fields["title"] = fields["title"].strip()[:200] or "New conversation"
     if "model" in fields:
-        fields["model"] = fields["model"].strip()[:200] or cfg("default_model")
+        fields["model"] = fields["model"].strip()[:200]
+        if not fields["model"]:
+            raise HTTPException(400, "Pick a model")
     if "ticket" in fields:
         if len(fields["ticket"]) > MAX_TICKET:
             raise HTTPException(400, f"Ticket text is limited to {MAX_TICKET:,} characters")

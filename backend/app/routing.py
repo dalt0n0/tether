@@ -1,4 +1,4 @@
-"""Auto model: an admin pairs a fast model with a strong one, and each step of a turn uses whichever fits.
+"""Tether Auto (not a provider's own "auto" model, such as Hatz's): an admin pairs a fast model with a strong one, and each step of a turn uses whichever fits.
 
 - A turn starts on the strong model when the request looks like diagnosis or change work (or is long, or brings
   documents), otherwise on the fast one.

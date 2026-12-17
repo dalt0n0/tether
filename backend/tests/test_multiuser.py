@@ -279,11 +279,13 @@ def main():
         vic.__exit__(None, None, None)
 
         # ---- chat settings: an unknown mode is refused; null leaves the NOT NULL fields as they were
-        pc = alice.post("/api/conversations", json={"title": "fields"}).json()["id"]
+        made = alice.post("/api/conversations", json={"title": "fields"}).json()
+        pc = made["id"]
         assert alice.patch(f"/api/conversations/{pc}", json={"mode": ""}).status_code == 400
         assert alice.patch(f"/api/conversations/{pc}", json={"title": None, "model": None, "mode": None}).status_code == 200
         got = alice.get(f"/api/conversations/{pc}").json()
-        assert got["title"] == "fields" and got["mode"] == "approve" and got["model"], got
+        assert got["title"] == "fields" and got["mode"] == "approve" and got["model"] == made["model"], got
+        assert made["model"] not in ("sonnet", "opus", "haiku")  # no alias fallback when no model can be listed
 
         # ---- malformed or oversized socket messages are refused and the socket stays usable
         with alice.websocket_connect(f"/ws/conversations/{pc}", headers={"origin": "http://testserver"}) as ws:

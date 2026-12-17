@@ -323,6 +323,21 @@ def main():
         assert len(user_msgs) == 1 and "SUMMARY-OK" in user_msgs[0]["content"] and "after compact" in user_msgs[0]["content"]
         db.ex("UPDATE provider_connections SET meta=? WHERE id=?", (json.dumps({"context": 32000}), conn))
 
+        # ---- default model: no alias fallback; the admin's default with its connection; else the first model
+        first = alice.get("/api/models").json()["connections"][0]
+        c = alice.post("/api/conversations", json={}).json()
+        assert (c["model"], c["connection_id"]) == (first["models"][0]["id"], first["id"]), c  # first model, first connection
+        assert c["model"] not in ("sonnet", "opus", "haiku")
+        assert admin.put("/api/settings", json={"default_model": "strong-mock", "default_connection_id": 99999},
+                         headers=ORIGIN).status_code == 400
+        assert admin.put("/api/settings", json={"default_model": "strong-mock", "default_connection_id": conn},
+                         headers=ORIGIN).status_code == 200
+        c = alice.post("/api/conversations", json={}).json()
+        assert (c["model"], c["connection_id"]) == ("strong-mock", conn), c
+        admin.put("/api/settings", json={"default_model": "fast-mock", "default_connection_id": None}, headers=ORIGIN)
+        assert alice.post("/api/conversations", json={}).json()["connection_id"] == conn  # found in the list
+        assert alice.patch(f"/api/conversations/{c['id']}", json={"model": " "}).status_code == 400
+
         # ---- Auto: a fast and a strong model from a shared connection
         personal = alice.post("/api/providers/connections", json={"kind": "openai", "api_key": "k"})
         if personal.status_code == 200:

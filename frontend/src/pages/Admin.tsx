@@ -220,7 +220,7 @@ function AgentSettings() {
   if (!s) return <div className="page muted">Loading…</div>;
   const save = async () => {
     const r = await api("/api/settings", { method: "PUT", body: {
-      default_model: s.default_model, auto_approve_readonly: s.auto_approve_readonly, enable_web_search: s.enable_web_search,
+      default_model: s.default_model || null, default_connection_id: s.default_model === "tether:auto" ? null : s.default_connection_id ?? null, auto_approve_readonly: s.auto_approve_readonly, enable_web_search: s.enable_web_search,
       web_search_max_uses: Number(s.web_search_max_uses), max_steps: Number(s.max_steps), command_timeout: Number(s.command_timeout),
       system_prompt_extra: s.system_prompt_extra, always_confirm: patterns.split("\n").map((p) => p.trim()).filter(Boolean),
       auto_models: s.auto_models?.fast && s.auto_models?.strong ? s.auto_models : null, compact_at: Number(s.compact_at),
@@ -235,13 +235,16 @@ function AgentSettings() {
       <div className="page-head"><h1>Agent settings</h1></div>
       <div className="card">
         <h3>Models</h3>
-        <label>Default model for new chats<ModelSelect value={s.default_model || "sonnet"} onChange={(m) => setS({ ...s, default_model: m })} /></label>
+        <label>Default model for new chats<ModelSelect sharedOnly value={s.default_model || ""} connectionId={s.default_connection_id}
+          onChange={(m, c) => setS({ ...s, default_model: m, default_connection_id: c })} /></label>
+        <p className="muted small">With none picked, a new chat starts on the first model of the first connection its person can use.</p>
         <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow web search (Hatz AI and Anthropic connections; off in each chat until turned on there)</label>
         <label>Web searches per reply<input type="number" min={1} max={10} value={s.web_search_max_uses} onChange={(e) => setS({ ...s, web_search_max_uses: e.target.value })} /></label>
       </div>
       <div className="card">
-        <h3>Auto model</h3>
-        <p className="muted small">Pair a fast model with a strong one and people can pick <b>Auto</b> in any chat. A turn starts on the fast
+        <h3>Tether Auto</h3>
+        <p className="muted small">Pair a fast model with a strong one and people can pick <b>Tether Auto</b> in any chat. This is Tether's
+          own switch, separate from any provider's "auto" model (Hatz has one; you can use it as either model here). A turn starts on the fast
           model for quick questions and on the strong one for diagnosis or change work; the strong model takes over when a command fails or is
           denied, and always plans changes. If one model errors, the other answers. Both come from shared connections.</p>
         <div className="grid2">
@@ -250,7 +253,7 @@ function AgentSettings() {
           <label>Strong model<ModelSelect sharedOnly allowAuto={false} value={s.auto_models?.strong?.model || "Pick a model"} connectionId={s.auto_models?.strong?.connection_id}
             onChange={(m, c) => setS({ ...s, auto_models: { ...(s.auto_models || {}), strong: { model: m, connection_id: c } } })} /></label>
         </div>
-        {s.auto_models && <div><button className="btn ghost small" onClick={() => setS({ ...s, auto_models: null })}>Turn Auto off</button></div>}
+        {s.auto_models && <div><button className="btn ghost small" onClick={() => setS({ ...s, auto_models: null })}>Turn Tether Auto off</button></div>}
       </div>
       <div className="card">
         <h3>Long chats</h3>

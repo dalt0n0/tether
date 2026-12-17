@@ -410,7 +410,7 @@ export default function Chat() {
           </div>
           <div className="f">
             <span className="label">Model</span>
-            <ModelSelect value={conv?.model || lastModel().model || "sonnet"} connectionId={conv ? conv.connection_id : lastModel().connection_id}
+            <ModelSelect value={conv ? conv.model : lastModel().model || ""} connectionId={conv ? conv.connection_id : lastModel().connection_id}
               onChange={(m, c) => (conv ? patch({ model: m, connection_id: c }) : newChat({ model: m, connection_id: c }))} />
           </div>
           <div className="f">
@@ -534,7 +534,7 @@ export default function Chat() {
           {running && !pending.length && (
             <div className="step lit">
               <span className="node running" />
-              <div className="thinking">Working…{liveModel && <span className="muted"> · Auto: {liveModel}</span>}</div>
+              <div className="thinking">Working…{liveModel && <span className="muted"> · Tether Auto: {liveModel}</span>}</div>
             </div>
           )}
           </div>}

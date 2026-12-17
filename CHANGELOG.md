@@ -16,7 +16,8 @@ what each kind of version bump means.
   version, with `-WhatIf` on each target server and shows what it would change. On the server, Tether first parses
   the command and refuses the preview, saying why, when any step could act for real: programs, cmdlets without
   `-WhatIf`, .NET method calls, file redirection, or changes to `$WhatIfPreference`.
-- **Auto model.** An admin pairs a fast and a strong model under *Agent settings*. *Auto* starts quick questions
+- **Tether Auto.** An admin pairs a fast and a strong model under *Agent settings*. *Tether Auto* is Tether's own
+  switch, listed under its own heading and separate from Hatz's `auto` model. It starts quick questions
   on the fast model and diagnosis or change work on the strong one. It switches to the strong model when a
   command fails or is denied, after many steps, and before any change: if the fast model proposes one, its
   reply is set aside and the strong model makes that step. If one model errors, the other answers.
@@ -34,6 +35,10 @@ what each kind of version bump means.
 
 ### Changed
 
+- **No more model aliases.** The model menu no longer lists `sonnet` / `opus` / `haiku` for Hatz, and new chats
+  no longer fall back to `sonnet`. A new chat starts on the admin's default model, which is now saved together
+  with its connection, or else on the first model of the first connection its person can use. `DEFAULT_MODEL`
+  is now empty by default. Chats that already use an alias keep it until someone picks another model.
 - When you edit a command before approving it, the chat, the export and the ticket note show the command that
   ran, and the agent is told that it was edited. Before, they showed the agent's original command.
 

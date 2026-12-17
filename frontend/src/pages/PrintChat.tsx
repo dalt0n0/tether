@@ -45,7 +45,7 @@ export default function PrintChat({ id }: { id: number }) {
         <h1>{c.title}</h1>
         <table className="print-meta">
           <tbody>
-            <tr><th>Servers</th><td>{servers}</td><th>Model</th><td>{c.model === "tether:auto" ? "Auto" : c.model}</td></tr>
+            <tr><th>Servers</th><td>{servers}</td><th>Model</th><td>{c.model === "tether:auto" ? "Tether Auto" : c.model}</td></tr>
             <tr><th>Engineer</th><td>{c.owner || c.created_by || ""}</td><th>Approval mode</th><td>{c.mode}</td></tr>
             <tr><th>Started</th><td>{first ? fmt(first) : ""}</td><th>Last activity</th><td>{last ? fmt(last) : ""}</td></tr>
             <tr><th>Exported</th><td colSpan={3}>{fmt(Date.now() / 1000)}</td></tr>
