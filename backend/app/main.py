@@ -923,12 +923,25 @@ def new_join_code(body: JoinIn, user=Operator):
         raise HTTPException(400, "This server's public address has unexpected characters. Set PUBLIC_URL.")
     code, exp = enrollment.new_code(user["username"], body.label[:80], user["id"])
     url = f"{base}/c/{code}"
-    return {"code": code, "expires_at": exp, "url": url,
-            "command": f"[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '{url}' | iex",
+    return {"code": code, "expires_at": exp, "url": url, "command": connect_command(url),
             "idle_minutes": settings.remote_idle_minutes, "max_hours": settings.session_max_hours}
 
 
 _CONNECT_TEMPLATE = (Path(__file__).parent / "connect.ps1").read_text(encoding="utf-8")
+_SCRIPT_START = "# Tether remote session"
+assert _CONNECT_TEMPLATE.startswith(_SCRIPT_START)
+
+
+def connect_command(url: str) -> str:
+    """The one-liner people paste. It runs what it downloads only if that is Tether's script: a web filter or proxy
+    that answers in Tether's place (a block page, a sign-in page) gets reported, not run as PowerShell."""
+    return ("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; "
+            f"$s = (iwr '{url}' -UseBasicParsing).Content; "
+            f"if (\"$s\" -like '{_SCRIPT_START}*') {{ iex $s }} else {{ "
+            "$t = if (\"$s\" -match '<title>\\s*([^<]+)') { $Matches[1].Trim() } else { (\"$s\" -replace '\\s+', ' ').Trim() }; "
+            "Write-Warning (\"That address didn't return Tether's connect script, so nothing was run. Something on this \" + "
+            "\"network, such as a web filter or proxy, probably answered instead. It said: \" + "
+            "$t.Substring(0, [Math]::Min(200, $t.Length))) }")
 _code_hits: dict[str, list[float]] = {}
 # The address is pasted into a script that runs elevated, inside single quotes: allow only URL characters.
 _SAFE_SERVER = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?(/[A-Za-z0-9._~\-/]*)?$")

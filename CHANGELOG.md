@@ -42,6 +42,12 @@ what each kind of version bump means.
 - When you edit a command before approving it, the chat, the export and the ticket note show the command that
   ran, and the agent is told that it was edited. Before, they showed the agent's original command.
 
+### Fixed
+
+- The connect command now checks that it downloaded Tether's script before running it. When a web filter or proxy
+  answers in Tether's place (a block or sign-in page), it runs nothing and shows what answered, instead of running
+  the page as PowerShell and failing with parse errors.
+
 ### Dependencies
 
 - Added `pypdfium2` to render scanned PDF pages. It ships its own PDFium build; no system packages are needed.
