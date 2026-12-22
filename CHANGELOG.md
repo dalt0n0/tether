@@ -8,6 +8,9 @@ what each kind of version bump means.
 
 ### Added
 
+- **Update notices.** Admins see "Update available" in the sidebar when a newer release is out. **Admin > Updates** has the
+  release notes and the backup and install commands to paste on the host. Tether asks GitHub twice a day; that can be
+  turned off there. It never installs anything itself.
 - **Several servers in one chat.** Attach up to 20 servers from the new **Servers** menu or with `/connect`. The
   agent runs read-only checks on all of them at once, with each server's output under its name and an audit row
   per server. A change on several servers needs one approval; *Allow every command on these servers* covers

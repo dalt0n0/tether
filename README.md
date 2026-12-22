@@ -244,6 +244,12 @@ Running it again (for example after `git pull`) keeps `.env`, the certificate an
 [CHANGELOG.md](CHANGELOG.md). To upgrade, back up the data volume, `git fetch --tags && git checkout vX.Y.Z`, then run
 `bash deploy/install.sh` again. The running version is shown at the bottom of the sidebar.
 
+**Update notices.** When a newer release is out, admins see **Update available** in the sidebar. **Admin > Updates** shows
+the release notes and the backup and install commands to paste on the host. Tether never installs an update itself: its
+container can't change the host. The check asks GitHub for the latest release twice a day and sends nothing about your
+server, though GitHub sees its public IP address, as with any request. You can turn it off on the same page and use
+**Check now** instead.
+
 Then:
 1. **Set up your reverse proxy** (next section), public DNS for `tether.example.com` pointing at it, and
    the port forward of TCP 443 to it.

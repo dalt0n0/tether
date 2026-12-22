@@ -141,6 +141,9 @@ ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 22px; }
 .nav-foot .version { font: 500 11px/16px var(--mono); color: var(--ink-3); padding: 0 2px 2px; }
 .kbd-hint { color: var(--ink-3); font-size: 12px; display: flex; align-items: center; gap: 4px; }
 .nav-warn { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--amber-text); border: 1px solid #5c4420; background: var(--amber-wash); padding: 6px 8px; border-radius: var(--r); text-decoration: none !important; }
+.nav-update { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--teal); border: 1px solid var(--rule-2); background: var(--teal-wash); padding: 6px 8px; border-radius: var(--r); text-decoration: none !important; }
+.nav-update:hover { border-color: var(--teal); }
+.nav-update b { font: 500 11.5px/16px var(--mono); margin-left: 6px; color: var(--ink); }
 .main { overflow: auto; min-width: 0; }
 .login { width: 360px; display: flex; flex-direction: column; gap: 8px; padding: 28px 28px 24px; }
 .login .btn { height: 36px; }
@@ -165,8 +168,14 @@ ol.steps { margin: 0 0 8px; padding-left: 18px; line-height: 22px; }
 .title-block .f:first-child { border-left: 0; }
 .title-block .v { font-size: 20px; line-height: 28px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
 
+/* updates */
+.update-check { margin-bottom: 16px; flex-wrap: wrap; } .update-check label.check { margin: 0; }
+.card h4 { font-size: 13.5px; font-weight: 600; margin: 16px 0 8px; }
+.cmd-block { display: flex; align-items: flex-start; gap: 8px; background: var(--ground); border: 1px solid var(--rule); border-radius: var(--r); padding: 10px 10px 10px 12px; margin: 8px 0; }
+.cmd-block pre { flex: 1; min-width: 0; margin: 0; font: 12.5px/19px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* ---------- tabs / segmented ---------- */
-.tabs { display: flex; gap: 4px; padding: 0 32px; border-bottom: 1px solid var(--rule); overflow-x: auto; flex-shrink: 0; background: var(--ground); position: sticky; top: 0; z-index: 5; }
+.tabs { display: flex; gap: 4px; padding: 0 32px; border-bottom: 1px solid var(--rule); overflow: auto hidden; scrollbar-width: none; flex-shrink: 0; background: var(--ground); position: sticky; top: 0; z-index: 5; }
 .tab { position: relative; display: flex; align-items: center; height: 44px; padding: 0 10px; color: var(--ink-2); font-size: 13.5px; font-weight: 500; white-space: nowrap; text-decoration: none !important; }
 .tab:hover { color: var(--ink); }
 .tab.active { color: var(--ink); }

@@ -66,6 +66,8 @@ Between releases, `main` keeps the last released number. The next number is chos
 
 - Fixes go into the latest minor release of the current major version. Security fixes are released as a patch
   as soon as they're ready. See [SECURITY.md](../SECURITY.md).
+- Admins see a notice in the sidebar when a newer release is out, with the commands to install it under
+  **Admin > Updates**.
 - **To upgrade:**
   1. Back up the data volume.
   2. Check out the new tag: `git fetch --tags && git checkout vX.Y.Z`.

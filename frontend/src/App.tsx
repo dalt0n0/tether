@@ -51,6 +51,25 @@ function LiveSessions() {
   );
 }
 
+/** Admins only: a newer release is out. The server does the checking; this just asks what it knows. */
+function UpdateNotice() {
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    const load = () => api("/api/version").then((r) => setVersion(r.update)).catch(() => {});
+    load();
+    const t = setInterval(load, 15 * 60_000);
+    window.addEventListener("tether-update-checked", load);
+    return () => { clearInterval(t); window.removeEventListener("tether-update-checked", load); };
+  }, []);
+  if (!version) return null;
+  return (
+    <NavLink to="/admin/updates" className="nav-update">
+      <Icon name="update" size={15} />
+      <span>Update available<b>{version}</b></span>
+    </NavLink>
+  );
+}
+
 export default function App() {
   const [me, setMe] = useState<any>(undefined);
   const [navOpen, setNavOpen] = useState(false);
@@ -118,6 +137,7 @@ export default function App() {
               {me.provider_mode === "personal" ? "Add your model provider" : isAdmin ? "Add a model provider" : "No model provider yet"}
             </NavLink>
           )}
+          {isAdmin && <UpdateNotice />}
           <div className="kbd-hint"><kbd>Ctrl</kbd><kbd>K</kbd> <span>command bar</span></div>
           <div className="me-row">
             <div style={{ minWidth: 0 }}><b>{me.display_name || me.username}</b><br /><span>{me.role}</span></div>

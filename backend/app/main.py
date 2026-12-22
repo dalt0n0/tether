@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, workflows
+from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, workflows
 from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, runners
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
@@ -37,8 +37,10 @@ async def lifespan(app: FastAPI):
     workflows.seed()
     await mcp.start_all()
     reaper = asyncio.create_task(remote.reap())
+    watcher = asyncio.create_task(updates.watch(lambda: bool(cfg("update_check"))))
     yield
     reaper.cancel()
+    watcher.cancel()
     await mcp.stop_all()
     await remote.close_all()
 
@@ -597,6 +599,10 @@ def _check_setting(k: str, v: Any) -> Any:
     if k == "default_connection_id" and v is not None:
         if not db.one("SELECT id FROM provider_connections WHERE id=? AND owner_id IS NULL", (v,)):
             raise HTTPException(400, "The default model must come from a shared connection")
+        return v
+    if k == "update_check":
+        if not isinstance(v, bool):
+            raise HTTPException(400, "update_check must be true or false")
         return v
     if k == "compact_at":
         try:
@@ -1816,7 +1822,28 @@ def health():
 
 @app.get("/api/version")
 def version(user=User):
-    return {"version": __version__}
+    """What the sidebar polls: the running version, and for admins whether a newer release is out."""
+    rel = updates.latest() if has_role(user, "admin") else None
+    return {"version": __version__, "update": rel["version"] if rel else None}
+
+
+def _updates_out() -> dict:
+    st = updates.state()
+    return {"version": __version__, "latest": updates.latest(), "checked_at": st.get("checked_at"), "error": st.get("error"),
+            "auto_check": bool(cfg("update_check")), "releases_url": updates.RELEASES_PAGE,
+            "sessions": sum(not x.closed.is_set() for x in remote.sessions.values()),
+            "running_chats": sum(r.running for r in runners.runners.values())}
+
+
+@app.get("/api/admin/updates")
+def get_updates(user=Admin):
+    return _updates_out()
+
+
+@app.post("/api/admin/updates/check")
+async def check_updates(user=Admin):
+    await updates.check_if_older_than(updates.CHECK_MIN_GAP)
+    return _updates_out()
 
 
 # ---------------------------------------------------------------- static SPA ----

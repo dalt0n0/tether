@@ -27,6 +27,7 @@ const P: Record<string, string> = {
   ticket: "M4 6h16v4a2 2 0 0 0 0 4v4H4v-4a2 2 0 0 0 0-4zM10 6v12",
   print: "M7 9V3h10v6M7 17H4V9h16v8h-3M7 14h10v7H7z",
   compact: "M4 8h16M4 16h16M12 3v3m0 0-2-2m2 2 2-2M12 21v-3m0 0-2 2m2-2 2 2",
+  update: "M12 4v11m0 0-4-4m4 4 4-4M5 20h14",
   server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
 };
 

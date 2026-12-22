@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Navigate, useParams } from "react-router-dom";
 import { api, fmtDur, fmtTime } from "../api";
 import { ProvidersAdmin } from "../components/Providers";
@@ -6,6 +6,7 @@ import ModelSelect from "../components/ModelSelect";
 import Users from "./Users";
 import McpPage from "./Mcp";
 import Audit from "./Audit";
+import Updates from "./Updates";
 
 const TABS = [
   ["users", "Users"],
@@ -16,14 +17,17 @@ const TABS = [
   ["audit", "Audit log"],
   ["signin", "Sign-in"],
   ["agent", "Agent settings"],
+  ["updates", "Updates"],
 ] as const;
 
 export default function Admin() {
   const { tab = "users" } = useParams();
+  const tabs = useRef<HTMLElement>(null);
+  useEffect(() => { tabs.current?.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tab]);
   if (!TABS.some(([t]) => t === tab)) return <Navigate to="/admin/users" replace />;
   return (
     <div className="admin">
-      <nav className="tabs" aria-label="Admin sections">
+      <nav className="tabs" aria-label="Admin sections" ref={tabs}>
         {TABS.map(([t, label]) => (
           <NavLink key={t} to={`/admin/${t}`} className={({ isActive }) => "tab" + (isActive ? " active" : "")}>{label}</NavLink>
         ))}
@@ -36,6 +40,7 @@ export default function Admin() {
       {tab === "audit" && <Audit />}
       {tab === "signin" && <SignIn />}
       {tab === "agent" && <AgentSettings />}
+      {tab === "updates" && <Updates onChecked={() => window.dispatchEvent(new Event("tether-update-checked"))} />}
     </div>
   );
 }

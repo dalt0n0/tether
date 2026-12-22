@@ -38,6 +38,7 @@ DEFAULTS = {
     "default_connection_id": None,  # the connection the default model is on
     "auto_models": None,  # {"fast": {"connection_id", "model"}, "strong": {...}}: what the Auto model picks between
     "compact_at": 0.7,  # compact a chat once it fills this share of the model's context window
+    "update_check": True,  # ask GitHub twice a day whether there is a newer Tether release
 }
 
 def _quiet() -> providers.Hooks:
