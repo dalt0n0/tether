@@ -7,6 +7,7 @@ is a scripted OpenAI-compatible mock that records every request.
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -87,8 +88,10 @@ SCRIPT = {  # first word of the newest typed message -> tool calls, given once
 
 
 def texts(m):
+    """What a message says, without the time Tether puts before the engineer's words."""
     c = m["content"]
-    return [c] if isinstance(c, str) else [p.get("text", "") for p in c or [] if p.get("type") == "text"]
+    parts = [c] if isinstance(c, str) else [p.get("text", "") for p in c or [] if p.get("type") == "text"]
+    return [re.sub(r"(?m)^\[\d{4}-\d\d-\d\d \d\d:\d\d UTC\] ", "", p) for p in parts]
 
 
 @mock.get("/v1/models")

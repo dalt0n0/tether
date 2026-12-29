@@ -330,7 +330,7 @@ def main():
         content = seen["hatz"][-1]["messages"][-1]["content"]
         assert [b["type"] for b in content] == ["image", "text", "text"], content
         assert content[0]["source"] == {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png()).decode()}
-        assert "Hatz sees HELIOTROPE" in content[1]["text"] and content[2]["text"] == "Look"
+        assert "Hatz sees HELIOTROPE" in content[1]["text"] and content[2]["text"].endswith(" UTC] Look")
 
         # a scanned PDF reaches Hatz as its (empty) text, a note, and an image of the page
         scan = upload(alice, scanned_pdf(), "scan.pdf").json()

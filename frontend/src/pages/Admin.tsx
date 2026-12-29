@@ -86,6 +86,7 @@ function AllSessions() {
 }
 
 const n = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)}M` : x >= 1e3 ? `${(x / 1e3).toFixed(1)}k` : String(x || 0));
+const share = (part: number, whole: number) => (part && whole ? `${Math.round((100 * part) / whole)}%` : "–");
 
 function Usage() {
   const [days, setDays] = useState(30);
@@ -102,7 +103,7 @@ function Usage() {
       </div>
       <div className="card flush">
         <table className="table">
-          <thead><tr><th>Person</th><th>Role</th><th className="num">Input tokens</th><th className="num">Output tokens</th>
+          <thead><tr><th>Person</th><th>Role</th><th className="num">Input tokens</th><th className="num">Cached</th><th className="num">Output tokens</th>
             <th className="num">Model calls</th><th className="num">Chats</th><th className="num">Commands</th><th className="num">Denied</th><th>Live</th><th>Last sign-in</th><th /></tr></thead>
           <tbody>
             {d.users.map((u: any) => (
@@ -110,7 +111,7 @@ function Usage() {
               <tr className={u.disabled ? "muted" : ""}>
                 <td><b>{u.display_name || u.username}</b>{u.display_name && <div className="muted small">{u.username}</div>}</td>
                 <td className="small">{u.role}{u.disabled ? " · disabled" : ""}</td>
-                <td className="num">{n(u.input_tokens)}</td><td className="num">{n(u.output_tokens)}</td>
+                <td className="num">{n(u.input_tokens)}</td><td className="num">{share(u.cached_tokens, u.input_tokens)}</td><td className="num">{n(u.output_tokens)}</td>
                 <td className="num">{u.model_calls}</td><td className="num">{u.conversations}</td>
                 <td className="num">{u.commands}</td><td className="num">{u.denied}</td>
                 <td>{u.live_sessions ? <span className="pill green">{u.live_sessions}</span> : ""}</td>
@@ -118,22 +119,23 @@ function Usage() {
                 <td><button className="btn ghost small" aria-expanded={openUser === u.id}
                   onClick={() => setOpenUser(openUser === u.id ? null : u.id)}>{openUser === u.id ? "Hide chats" : "View chats"}</button></td>
               </tr>
-              {openUser === u.id && <tr className="sub"><td colSpan={11}><UserChats uid={u.id} name={u.display_name || u.username} onChange={load} /></td></tr>}
+              {openUser === u.id && <tr className="sub"><td colSpan={12}><UserChats uid={u.id} name={u.display_name || u.username} onChange={load} /></td></tr>}
               </Fragment>
             ))}
           </tbody>
         </table>
       </div>
+      <p className="muted small">Cached is the share of the input the provider read from its prompt cache, which it charges less for.</p>
       <h3>By person, provider and model</h3>
       <div className="card flush">
         <table className="table">
-          <thead><tr><th>Person</th><th>Provider</th><th>Model</th><th className="num">Input</th><th className="num">Output</th><th className="num">Calls</th></tr></thead>
+          <thead><tr><th>Person</th><th>Provider</th><th>Model</th><th className="num">Input</th><th className="num">Cached</th><th className="num">Output</th><th className="num">Calls</th></tr></thead>
           <tbody>
             {d.by_model.map((r: any, i: number) => (
               <tr key={i}><td>{r.username}</td><td className="small">{r.provider || "hatz"}</td><td className="small mono">{r.model}</td>
-                <td className="num">{n(r.input)}</td><td className="num">{n(r.output)}</td><td className="num">{r.calls}</td></tr>
+                <td className="num">{n(r.input)}</td><td className="num">{share(r.cached, r.input)}</td><td className="num">{n(r.output)}</td><td className="num">{r.calls}</td></tr>
             ))}
-            {!d.by_model.length && <tr><td colSpan={6} className="muted">No model usage in this period.</td></tr>}
+            {!d.by_model.length && <tr><td colSpan={7} className="muted">No model usage in this period.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -229,6 +231,7 @@ function AgentSettings() {
       web_search_max_uses: Number(s.web_search_max_uses), max_steps: Number(s.max_steps), command_timeout: Number(s.command_timeout),
       system_prompt_extra: s.system_prompt_extra, always_confirm: patterns.split("\n").map((p) => p.trim()).filter(Boolean),
       auto_models: s.auto_models?.fast && s.auto_models?.strong ? s.auto_models : null, compact_at: Number(s.compact_at),
+      compact_tokens: Math.round(Number(s.compact_tokens)), output_chars: Math.round(Number(s.output_chars)),
     } }).catch((e) => { setMsg(""); alert(e.message); return null; });
     if (!r) return;
     setS(r);
@@ -261,12 +264,19 @@ function AgentSettings() {
         {s.auto_models && <div><button className="btn ghost small" onClick={() => setS({ ...s, auto_models: null })}>Turn Tether Auto off</button></div>}
       </div>
       <div className="card">
-        <h3>Long chats</h3>
+        <h3>Long chats and token use</h3>
         <label>Summarise the older part of a chat once it fills this share of the model's context window
           <select value={String(s.compact_at)} onChange={(e) => setS({ ...s, compact_at: e.target.value })}>
             {[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => <option key={v} value={String(v)}>{Math.round(v * 100)}%</option>)}
           </select>
         </label>
+        <div className="grid2">
+          <label>…or once the model reads this many tokens per step<input type="number" min={20000} max={2000000} step={10000} value={s.compact_tokens}
+            onChange={(e) => setS({ ...s, compact_tokens: e.target.value })} /></label>
+          <label>Most characters of one command's output the model gets<input type="number" min={4000} max={60000} step={1000} value={s.output_chars}
+            onChange={(e) => setS({ ...s, output_chars: e.target.value })} /></label>
+        </div>
+        <p className="muted small">Longer output reaches the model as its start and end; people can open all of it in the chat.</p>
         <p className="muted small">The summary keeps the request, findings, changes made and open questions; the full chat stays visible to
           people. Anyone can also type /compact in a chat.</p>
       </div>

@@ -55,18 +55,23 @@ KINDS: dict[str, dict] = {
 FALLBACK_CONTEXT = 128_000
 CUSTOM_CONTEXT = 32_768  # local models usually run with far less than the cloud's 128k
 _NO_STREAM: set[tuple[str, str]] = set()  # (kind, model) whose streaming failed once
+_NO_CACHE: set[tuple[int, str]] = set()  # (connection id, model) that refused prompt-cache markers
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
 class Reply:
     content: list[dict]
     stop_reason: str | None
-    input_tokens: int = 0
+    input_tokens: int = 0  # everything the model read, cached or not
     output_tokens: int = 0
+    cached_tokens: int = 0  # the part of input_tokens read from the provider's prompt cache (cheaper)
+    cache_write_tokens: int = 0  # the part written to it for the next call
 
 
 @dataclass
@@ -232,24 +237,82 @@ def forget(conn_id: int) -> None:
 
 
 # ----------------------------------------------------------------- completions ----
+def _marks_cache(c: dict, model: str) -> bool:
+    """Whether to mark what the provider should cache. Claude caches only what is marked; OpenAI, ChatGPT and most
+    others cache a repeated beginning by themselves and need no marks."""
+    m = model.lower()
+    if (c["id"], model) in _NO_CACHE:
+        return False
+    return (KINDS[c["kind"]]["api"] == "anthropic" or (c["kind"] == "openrouter" and m.startswith("anthropic/"))
+            or (c["kind"] == "bedrock" and ("anthropic." in m or "amazon.nova" in m)))
+
+
+def _refused(e: Exception, c: dict) -> bool:
+    """Could the cache markers be why this call was turned down? Hatz documents none, so any answer of 500 counts too."""
+    status = getattr(e, "status_code", None)
+    return status in (400, 422) or (status == 403 and "cach" in str(e).lower()) or (status == 500 and c["kind"] == "hatz")
+
+
 async def complete(c: dict, model: str, system: str, messages: list[dict], tools: list[dict],
-                   max_tokens: int, hooks: Hooks) -> Reply:
+                   max_tokens: int, hooks: Hooks, status: str = "", cache: bool = False) -> Reply:
+    """One model call. status: the part of the instructions that changes during a chat, sent after the rest so that what
+    comes before it can be cached. cache: this conversation will be sent again, so ask for it to be cached."""
+    if cache and _marks_cache(c, model):
+        try:
+            return await _complete(c, model, system, status, messages, tools, max_tokens, hooks, True)
+        except Exception as e:
+            if hooks.streamed or not _refused(e, c):
+                raise
+        # Try once without the markers, and leave them out from now on only if that works.
+        reply = await _complete(c, model, system, status, messages, tools, max_tokens, hooks, False)
+        _NO_CACHE.add((c["id"], model))
+        return reply
+    return await _complete(c, model, system, status, messages, tools, max_tokens, hooks, False)
+
+
+async def _complete(c, model, system, status, messages, tools, max_tokens, hooks, cache) -> Reply:
     api = KINDS[c["kind"]]["api"]
     if api == "anthropic":
+        if cache:
+            system, messages = _cache_marks(system, status, messages)
+        else:
+            system = _joined(system, status)
         return await _anthropic(c, model, system, messages, tools, max_tokens, hooks)
     tools = [t for t in tools if "input_schema" in t]  # server tools (web search) are Anthropic-only
     if api == "chat":
         if c["kind"] == "custom":  # leave room for the prompt in a small local context window
             max_tokens = max(512, min(max_tokens, context_window(c, model) // 4))
-        return await _chat(c, model, system, messages, tools, max_tokens, hooks)
+        return await _chat(c, model, _joined(system, status), messages, tools, max_tokens, hooks, cache)
     if api == "bedrock":
-        return await _bedrock(c, model, system, messages, tools, max_tokens, hooks)
-    return await _responses(c, model, system, messages, tools, hooks)
+        return await _bedrock(c, model, system, status, messages, tools, max_tokens, hooks, cache)
+    return await _responses(c, model, _joined(system, status), messages, tools, hooks)
 
 
-async def _anthropic(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
+def _joined(system: str, status: str) -> str:
+    return f"{system}\n{status}" if status else system
+
+
+def _cache_marks(system: str, status: str, messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Anthropic: mark the end of the fixed instructions (tools come before them, so they are covered) and the end of
+    the conversation so far. The next call finds the second mark's prefix again and pays full price only for what is new."""
+    mark = {"cache_control": {"type": "ephemeral"}}
+    sys = [{"type": "text", "text": system, **mark}] + ([{"type": "text", "text": status}] if status else [])
+    last = messages[-1] if messages else None
+    if last and isinstance(last.get("content"), list) and last["content"]:
+        b = last["content"][-1]
+        if b.get("type") in ("tool_result", "image", "document") or (b.get("type") == "text" and b.get("text")):
+            messages = messages[:-1] + [{**last, "content": last["content"][:-1] + [{**b, **mark}]}]
+    return sys, messages
+
+
+async def _anthropic(c, *args) -> Reply:
     base = f"{_base(c)}/anthropic" if c["kind"] == "hatz" else _base(c)
-    client = AsyncAnthropic(api_key=decrypt(c["secret_enc"]), base_url=base, max_retries=2, timeout=600)
+    # Closed here: left to the garbage collector, its connections can be closed from another thread's event loop.
+    async with AsyncAnthropic(api_key=decrypt(c["secret_enc"]), base_url=base, max_retries=2, timeout=600) as client:
+        return await _anthropic_once(client, c, *args)
+
+
+async def _anthropic_once(client, c, model, system, messages, tools, max_tokens, hooks) -> Reply:
     kwargs = dict(model=model, max_tokens=max_tokens, system=system, messages=messages, tools=tools)
     key = (c["kind"], model)
     try:
@@ -276,8 +339,9 @@ async def _anthropic(c, model, system, messages, tools, max_tokens, hooks) -> Re
             if b.type == "text":
                 hooks.text(b.text)
     u = msg.usage
+    read, wrote = getattr(u, "cache_read_input_tokens", 0) or 0, getattr(u, "cache_creation_input_tokens", 0) or 0
     return Reply([b.model_dump(mode="json", exclude_none=True) for b in msg.content], msg.stop_reason,
-                 getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0)
+                 (getattr(u, "input_tokens", 0) or 0) + read + wrote, getattr(u, "output_tokens", 0) or 0, read, wrote)
 
 
 class _SkipStream(Exception):
@@ -343,12 +407,14 @@ async def _raise_for(resp: httpx.Response, what: str) -> None:
             body = err.get("message") if isinstance(err, dict) else (err or body)
         except Exception:
             pass
-        raise ProviderError(f"{what} returned {resp.status_code}: {body}")
+        raise ProviderError(f"{what} returned {resp.status_code}: {body}", resp.status_code)
 
 
-async def _chat(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
+async def _chat(c, model, system, messages, tools, max_tokens, hooks, cache=False) -> Reply:
     body: dict[str, Any] = {"model": model, "messages": _to_chat(system, messages), "stream": True,
                             "stream_options": {"include_usage": True}}
+    if cache:  # OpenRouter places the marks itself
+        body["cache_control"] = {"type": "ephemeral"}
     body["max_completion_tokens" if c["kind"] == "openai" else "max_tokens"] = max_tokens
     if tools:
         body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
@@ -391,7 +457,9 @@ async def _chat(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
         content.append({"type": "tool_use", "id": s["id"] or f"call_{secrets.token_hex(6)}", "name": s["name"],
                         "input": args if isinstance(args, dict) else {"value": args}})
     stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
-    return Reply(content, stop, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+    seen = usage.get("prompt_tokens_details") or {}
+    return Reply(content, stop, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0),
+                 int(seen.get("cached_tokens") or 0), int(seen.get("cache_write_tokens") or 0))
 
 
 # ------------------------------------------------------------------ AWS Bedrock ----
@@ -501,9 +569,13 @@ def _to_converse(messages: list[dict]) -> list[dict]:
     return out
 
 
-async def _bedrock(c, model, system, messages, tools, max_tokens, hooks) -> Reply:
-    body: dict[str, Any] = {"messages": _to_converse(messages), "system": [{"text": system}],
+async def _bedrock(c, model, system, status, messages, tools, max_tokens, hooks, cache=False) -> Reply:
+    mark = [{"cachePoint": {"type": "default"}}] if cache else []
+    body: dict[str, Any] = {"messages": _to_converse(messages),
+                            "system": [{"text": system}, *mark, *([{"text": status}] if status else [])],
                             "inferenceConfig": {"maxTokens": max_tokens}}
+    if mark and body["messages"]:
+        body["messages"][-1]["content"] += mark
     if tools:
         body["toolConfig"] = {"tools": [{"toolSpec": {"name": t["name"], "description": t.get("description") or t["name"],
                                                       "inputSchema": {"json": t["input_schema"]}}} for t in tools]}
@@ -522,7 +594,7 @@ async def _bedrock(c, model, system, messages, tools, max_tokens, hooks) -> Repl
                 msg = r.json().get("message") or r.text
             except Exception:
                 msg = r.text
-            raise ProviderError(f"AWS Bedrock returned {r.status_code}: {str(msg)[:600]}")
+            raise ProviderError(f"AWS Bedrock returned {r.status_code}: {str(msg)[:600]}", r.status_code)
         data = r.json()
     content: list[dict] = []
     text = ""
@@ -539,7 +611,8 @@ async def _bedrock(c, model, system, messages, tools, max_tokens, hooks) -> Repl
     stop = data.get("stopReason")
     stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else ("max_tokens" if stop == "max_tokens" else "end_turn")
     u = data.get("usage") or {}
-    return Reply(content, stop, int(u.get("inputTokens") or 0), int(u.get("outputTokens") or 0))
+    read, wrote = int(u.get("cacheReadInputTokens") or 0), int(u.get("cacheWriteInputTokens") or 0)
+    return Reply(content, stop, int(u.get("inputTokens") or 0) + read + wrote, int(u.get("outputTokens") or 0), read, wrote)
 
 
 def _to_responses(messages: list[dict]) -> list[dict]:
@@ -635,7 +708,8 @@ async def _responses_once(c, body, tok, hooks) -> Reply:
         content.insert(0, {"type": "text", "text": out_text})
     u = final.get("usage") or {}
     stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
-    return Reply(content, stop, int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0))
+    return Reply(content, stop, int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0),
+                 int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0))
 
 
 # --------------------------------------------------------- Sign in with ChatGPT ----

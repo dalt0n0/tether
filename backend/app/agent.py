@@ -24,7 +24,7 @@ from .safety import DEFAULT_ALWAYS_CONFIRM, always_confirm_match, classify_power
 from .settings import settings
 
 MODES = ("approve", "auto", "readonly")
-MAX_TOOL_RESULT = 40_000
+MAX_TOOL_RESULT = 200_000  # kept and shown; the model gets output_chars of it
 MAX_HOSTS_PER_CALL = 20
 MAX_QUEUED = 10  # messages waiting for the agent in one chat
 PLAN_STATES = ("todo", "doing", "done")
@@ -46,6 +46,8 @@ DEFAULTS = {
     "default_connection_id": None,  # the connection the default model is on
     "auto_models": None,  # {"fast": {"connection_id", "model"}, "strong": {...}}: what the Auto model picks between
     "compact_at": 0.7,  # compact a chat once it fills this share of the model's context window
+    "compact_tokens": 400_000,  # ...or once the model reads this many tokens per step, whichever comes first
+    "output_chars": 20_000,  # the most the model gets of one tool result (its start and end)
     "update_check": True,  # ask GitHub twice a day whether there is a newer Tether release
 }
 
@@ -282,6 +284,7 @@ class ConversationRunner:
         # The step in hand: finished tool results not stored yet, and the call a stop cut off.
         self.finished: tuple[list[dict], dict] = ([], {})
         self.cut_off = ""
+        self.context_tokens = 0  # what the last model call read, as the provider counted it (0: not known)
         self.accepted: deque[str] = deque(maxlen=200)  # ids of messages taken from pages, so a resend isn't doubled
 
     # ---- plumbing
@@ -526,7 +529,7 @@ class ConversationRunner:
     # ---- the loop
     def _say(self, text: str, files: list[dict]) -> None:
         """Put the engineer's message into the conversation and show it on every open page."""
-        self._append("user", files + ([{"type": "text", "text": text}] if text.strip() else []))
+        self._append("user", files + ([{"type": "text", "text": text, "at": db.now()}] if text.strip() else []))
         self.emit({"type": "user_message", "text": text if text.strip() else "", "files": files})
         if self.conv()["title"] in ("New conversation", ""):
             title = (text.strip().splitlines() or [", ".join(f["name"] for f in files)])[0][:70]
@@ -610,13 +613,14 @@ class ConversationRunner:
             self.emit({"type": "turn_end", "outcome": outcome})
             self._announce("idle", outcome=outcome, seconds=round(time.time() - began))
 
-    def _system_prompt(self, conv: dict) -> str:
+    def _system_prompt(self, conv: dict) -> tuple[str, str]:
+        """The instructions, and separately the few lines that change during a chat. Providers cache a conversation by
+        its unchanged beginning, so anything that changes often (above all a clock) must stay out of the first part."""
         attached = [h for h in (_host_by_name(None, i, conv["owner_id"]) for i in conv_host_ids(conv)) if h]
         hosts = db.q("SELECT id, name, tags FROM hosts WHERE owner_id IS ? ORDER BY name", (conv["owner_id"],))
-        lines = [
-            "You are Tether, an operations agent that helps an MSP engineer troubleshoot and manage servers.",
-            f"Current date/time (UTC): {datetime.now(timezone.utc):%Y-%m-%d %H:%M}.",
-            f"Approval mode: {conv['mode']}. "
+        lines = ["You are Tether, an operations agent that helps an MSP engineer troubleshoot and manage servers."]
+        now = [
+            f"Approval mode now: {conv['mode']}. "
             + {"approve": "Commands that may change state wait for the engineer's approval; read-only ones may run at once.",
                "auto": "Commands run without approval except a small set of dangerous patterns.",
                "readonly": "Only read-only commands are allowed; anything else is refused. Propose changes as text instead."}[conv["mode"]],
@@ -625,22 +629,25 @@ class ConversationRunner:
             info = json.loads(host["last_info"] or "{}")
             lines.append(
                 f"Attached server{' (the default target)' if n == 0 and len(attached) > 1 else ''}: "
-                f"{host['name']} ({host['address']}), PowerShell, session "
-                f"{'OPEN' if host['id'] in remote.sessions else 'NOT OPEN (ask the technician to run the connect command)'}. "
+                f"{host['name']} ({host['address']}), PowerShell. "
                 f"Last known info: {json.dumps(info)}. Notes: {host['notes'] or '-'}")
+            now.append(f"Session on {host['name']}: " + (
+                "OPEN." if host["id"] in remote.sessions else "NOT OPEN (ask the technician to run the connect command)."))
         if len(attached) > 1:
             lines.append("Several servers are attached. To check or change the same thing on more than one, call "
                          "remote_powershell once with hosts=[...] rather than once per server. Name the server in "
                          "every finding.")
         if not attached:
             lines.append("No host is attached. Use list_hosts and pass host= to remote_powershell if needed.")
-        if hosts:
-            lines.append("Servers with an open session: " + (", ".join(h["name"] for h in hosts if h["id"] in remote.sessions) or "none"))
+        if hosts and not attached:  # with servers attached, list_hosts has the others
+            now.append("Servers with an open session: " + (", ".join(h["name"] for h in hosts if h["id"] in remote.sessions) or "none"))
         lines += [
             "How to work:",
             "- Start with read-only discovery. Form a hypothesis, gather evidence, then act.",
             "- Fill in `purpose` for every command; the engineer sees it in the approval card.",
-            "- Keep output small: Select-Object the properties you need, filter early, use -First/Select -First.",
+            "- Keep output small: Select-Object the properties you need, filter early, use -First/Select -First. You get "
+            "only the start and the end of a very long result.",
+            "- The engineer's messages start with the time they were sent (UTC). For the time now, ask the server.",
             "- Before any change, say what it will do and how to roll it back. After a change, verify it worked.",
             "- Prefer one well-built command over many tiny ones, but do not chain unrelated risky changes together.",
             "- If a command is denied, do not retry it in another form; ask or propose alternatives.",
@@ -662,7 +669,7 @@ class ConversationRunner:
         extra = cfg("system_prompt_extra")
         if extra:
             lines.append(extra)
-        return "\n".join(lines)
+        return "\n".join(lines), "\n".join(now)
 
     def _tool_specs(self, conv: dict, conn: dict) -> list[dict]:
         specs = list(BUILTIN_TOOLS)
@@ -718,9 +725,24 @@ class ConversationRunner:
         native_pdf = providers.KINDS[conn["kind"]]["api"] == "anthropic" and conn["kind"] != "hatz"
         return attachments.expand(self._trimmed(conv, conn, model), native_pdf, vision=True)
 
+    def _for_model(self) -> list[dict]:
+        """The stored history as the model reads it: long tool results shortened, messages dated. It has to come out the
+        same on every call, or the provider's prompt cache is no use."""
+        limit = int(cfg("output_chars"))
+
+        def block(b: dict) -> dict:
+            if b.get("type") == "tool_result" and isinstance(b.get("content"), str):
+                return {**b, "content": summaries.clip_output(b["content"], limit)}
+            if b.get("type") == "text" and "at" in b:
+                sent = datetime.fromtimestamp(b["at"], timezone.utc)
+                return {"type": "text", "text": f"[{sent:%Y-%m-%d %H:%M} UTC] {b['text']}"}
+            return b
+        return [{**m, "content": [block(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
+                for m in self._flatten_server_tools(self._load())]
+
     def _summarised(self, conv: dict) -> list[dict]:
         """The stored history with its compacted part replaced by the summary."""
-        msgs = self._flatten_server_tools(self._load())
+        msgs = self._for_model()
         n = int(conv.get("summary_count") or 0)
         if not conv.get("summary") or not 0 < n <= len(msgs):
             return msgs
@@ -804,10 +826,9 @@ class ConversationRunner:
         return p.risk == "write" or bool(p.critical)
 
     def _record_usage(self, conn: dict, model: str, reply: providers.Reply, conv: dict) -> None:
-        db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens,user_id,provider) "
-              "VALUES(?,?,?,?,?,?,?)", (db.now(), self.conv_id, model, reply.input_tokens,
-                                        reply.output_tokens, conv["owner_id"], conn["kind"]))
-        self.emit({"type": "usage", "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens})
+        record_usage(self.conv_id, conn, model, reply, conv["owner_id"])
+        self.emit({"type": "usage", "input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens,
+                   "cached_tokens": reply.cached_tokens})
 
     async def _call_model(self, conv: dict) -> tuple[providers.Reply, str]:
         conn, model = self.model_for(conv)
@@ -824,9 +845,10 @@ class ConversationRunner:
                 tool_pending=lambda n: self.emit({"type": "tool_pending", "name": n}),
                 notice=lambda s: self.emit({"type": "notice", "text": s}))
             try:
-                reply = await providers.complete(conn, model, self._system_prompt(conv),
-                                                 self._context_messages(conv, conn, model), self._tool_specs(conv, conn),
-                                                 settings.max_tokens, hooks)
+                system, status = self._system_prompt(conv)
+                reply = await providers.complete(conn, model, system, self._context_messages(conv, conn, model),
+                                                 self._tool_specs(conv, conn), settings.max_tokens, hooks,
+                                                 status=status, cache=True)
             except (asyncio.CancelledError, KeyboardInterrupt):
                 raise
             except Exception as e:
@@ -836,22 +858,25 @@ class ConversationRunner:
                 self.emit({"type": "notice", "text": f"Tether Auto: {model} failed ({type(e).__name__}); trying the other model."})
                 continue
             self._record_usage(conn, model, reply, conv)
+            self.context_tokens = reply.input_tokens
             return reply, model
         raise RuntimeError("unreachable")
 
     # ---- compaction
     async def _maybe_compact(self, conv: dict, conn: dict, model: str, force: bool = False) -> bool:
         """Summarise the older part of a long chat so the model keeps the thread instead of losing it to trimming.
-        Runs when the history fills compact_at of the context window, or on /compact."""
-        msgs = self._flatten_server_tools(self._load())
+        Runs when the history fills compact_at of the context window or reaches compact_tokens, or on /compact."""
+        msgs = self._for_model()
         n0 = int(conv.get("summary_count") or 0)
         budget = providers.context_window(conn, model) * 3
         total = sum(self._size(m) for m in msgs[n0:]) + len(conv.get("summary") or "")
-        if not force and total <= budget * float(cfg("compact_at") or 0.7):
+        ceiling = int(cfg("compact_tokens"))
+        size = self.context_tokens or total // 4  # the provider's count when there is one, else an estimate
+        if not force and total <= budget * float(cfg("compact_at") or 0.7) and size < ceiling:
             return False
         # Cut just before an assistant message, so the kept part starts cleanly (its tool calls and their results
         # stay together). Keep up to a third of the budget, and at least the last exchange.
-        target, tail, cut = budget * 0.35, 0, None
+        target, tail, cut = min(budget * 0.35, ceiling * 1.5), 0, None
         for i in range(len(msgs) - 1, n0, -1):
             tail += self._size(msgs[i])
             if tail > target:
@@ -881,6 +906,7 @@ class ConversationRunner:
         if not summary:
             return False
         db.ex("UPDATE conversations SET summary=?, summary_count=? WHERE id=?", (summary, cut, self.conv_id))
+        self.context_tokens = 0
         self.emit({"type": "compacted", "upto": cut})
         return True
 
@@ -1018,7 +1044,7 @@ class ConversationRunner:
         dur = int((time.time() - started) * 1000)
         meta.update(extra, duration_ms=dur)
         if len(out) > MAX_TOOL_RESULT:
-            out = out[: MAX_TOOL_RESULT // 2] + f"\n...[{len(out) - MAX_TOOL_RESULT} chars cut]...\n" + out[-MAX_TOOL_RESULT // 2:]
+            out = summaries.cut(out, MAX_TOOL_RESULT)
         if extra.get("per_host"):  # one audit row per server, each with its own output and result
             for h in extra["per_host"]:
                 self._audit(call, p, meta["decision"], h["ok"], h["duration_ms"], h.pop("output"), host=h["host"])
@@ -1026,6 +1052,8 @@ class ConversationRunner:
             self._audit(call, p, meta["decision"], not is_error, dur, out)
         if meta.get("edited"):
             out = f"[The engineer edited your command before it ran. What ran:\n{p.command}]\n\n" + out
+        if len(out) > int(cfg("output_chars")):
+            meta["shortened"] = True  # for the model only; the page says so
         self.emit({"type": "tool_result", "tool_use_id": call.id, "output": out, "is_error": is_error, **meta})
         return out, is_error, meta
 
@@ -1073,7 +1101,8 @@ class ConversationRunner:
                                                      **({"stopped": True} if res.cancelled else {})}
             results = await asyncio.gather(*(remote.run(h["id"], command, timeout=timeout, cancel=self.tool_cancel, by=by)
                                              for h in found))
-            out = "\n\n".join(f"===== {h['name']} =====\n{r.for_model()}" for h, r in zip(found, results, strict=True))
+            each = MAX_TOOL_RESULT // len(found) - 200  # so that no server's part is lost to the limit
+            out = "\n\n".join(f"===== {h['name']} =====\n{summaries.cut(r.for_model(), each)}" for h, r in zip(found, results, strict=True))
             failed = [h["name"] for h, r in zip(found, results, strict=True) if not r.ok]
             summary = (f"[ran on {len(found)} servers; failed on: {', '.join(failed)}]" if failed
                        else f"[ran on {len(found)} servers; all succeeded]")
@@ -1111,6 +1140,13 @@ class ConversationRunner:
                 out, err = await mcp.call(st, t.name, a)
                 return out, err, {}
         return f"Unknown tool {call.name}", True, {}
+
+
+def record_usage(conv_id: int, conn: dict, model: str, reply: providers.Reply, user_id: int) -> None:
+    db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens,cached_tokens,cache_write_tokens,"
+          "user_id,provider) VALUES(?,?,?,?,?,?,?,?,?)",
+          (db.now(), conv_id, model, reply.input_tokens, reply.output_tokens, reply.cached_tokens,
+           reply.cache_write_tokens, user_id, conn["kind"]))
 
 
 def stored_messages(conv_id: int) -> list[dict]:

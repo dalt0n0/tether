@@ -195,6 +195,7 @@ export default function ToolCard({ t, since, onStop }: { t: ToolItem; since?: nu
           {isShell && m.command && m.command !== t.input?.command && <pre className="code">{t.input?.command}</pre>}
           {isShell && m.command && m.command !== t.input?.command && <div className="small muted">What ran:</div>}
           {isShell ? <pre className="code">{command}</pre> : <pre className="code">{JSON.stringify(t.input, null, 2)}</pre>}
+          {m.shortened && <div className="small muted">Long output: the agent got only its start and end.</div>}
           {t.result !== undefined && <pre className={"output" + (t.is_error ? " err" : "")}>{t.result || "(no output)"}</pre>}
         </div>
       )}

@@ -38,6 +38,7 @@ jobs:
           python tests/test_v12.py
           python tests/test_updates.py
           python tests/test_chat_flow.py
+          python tests/test_tokens.py
       - name: Dependency vulnerabilities
         run: pip-audit -r requirements.txt
       - name: Static analysis

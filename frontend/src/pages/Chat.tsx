@@ -527,7 +527,7 @@ export default function Chat() {
             <button className="btn ghost small attach" title="Attach images, PDFs, Office or text files (or paste or drop them here)"
               aria-label="Attach files" onClick={() => fileInput.current?.click()}><Icon name="clip" size={15} /></button>
             <span className="muted small tnum">
-              {tokens.in + tokens.out > 0 ? `${tokens.in.toLocaleString()} in · ${tokens.out.toLocaleString()} out tokens this session` : "Enter sends · Shift+Enter for a new line"}
+              {tokens.in + tokens.out > 0 ? `${tokens.in.toLocaleString()} in${tokens.cached ? ` (${Math.round(100 * tokens.cached / tokens.in)}% cached)` : ""} · ${tokens.out.toLocaleString()} out tokens this session` : "Enter sends · Shift+Enter for a new line"}
             </span>
             <span className="grow" />
             {!running && items.length > 6 && <button className="btn ghost small" onClick={compact}

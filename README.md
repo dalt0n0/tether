@@ -446,7 +446,7 @@ Mocks and tests:
 - Run without a real provider: start `uvicorn tests.mock_hatz:app --port 9000` and add a shared Hatz
   connection with base URL `http://127.0.0.1:9000/v1` (allowed with `ALLOW_INSECURE_AGENT=true`) and any key.
 - OAuth MCP mock: `uvicorn tests.mock_oauth_mcp:app --port 9100`.
-- Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`.
+- Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`, `test_chat_flow.py`, `test_tokens.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
 
 ## Working alongside the agent
@@ -480,6 +480,20 @@ Pick servers in the **Servers** menu at the top of a chat, or type `/connect <se
 - A **change** on several servers shows one approval card listing them all. Approving runs it on each;
   *Allow every command on these servers* covers each of them for the rest of the chat.
 - A server that isn't attached, or whose session has ended, stops the whole command: nothing runs anywhere.
+
+## Token use
+
+Every step of a task sends the model the whole chat again, so Tether keeps that cheap:
+
+- **Prompt caching.** On Claude models Tether marks the conversation for caching; the provider then charges a fraction of
+  the price for the part it has already read (each provider sets its own rates, and a cache usually lasts a few minutes).
+  OpenAI and many others do this by themselves. If a provider refuses the marks, Tether goes on without them.
+- **Long output.** The model gets the start and the end of a long result, 20,000 characters in all; you can open the rest
+  in the chat. The agent is told what was left out and can run a narrower command.
+- **Compaction** starts at 70% of the model's context window or at 400,000 tokens per step, whichever comes first.
+
+The last two are set under **Admin > Agent settings**. The chat and **Admin > Usage** show how much of the input was
+cached. If it stays at zero, the provider isn't caching or doesn't report it.
 
 ## Preview before you approve
 

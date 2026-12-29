@@ -20,6 +20,12 @@ what each kind of version bump means.
 - **See which chats need you.** The chat list marks chats that are working, waiting for approval, finished or failed;
   the sidebar and the browser tab show when an approval is waiting. **Settings > Account > Alerts on this browser**
   adds desktop alerts while Tether is open in a tab. No outside notification service is involved.
+- **Prompt caching.** On Claude models (Anthropic, Bedrock, OpenRouter, and Hatz if it accepts it) Tether asks the provider
+  to cache the conversation, so each step pays full price only for what is new. Details that change during a chat now
+  come last, which also helps providers that cache by themselves, such as OpenAI. A provider that refuses is called
+  without it. The chat and **Admin > Usage** show the cached share of the input.
+- **Limits on token use**, under **Admin > Agent settings**: a chat is also compacted once the model reads 400,000 tokens
+  per step, and the model gets at most 20,000 characters of one command's output (its start and end).
 - More than three read-only steps in a row fold into one line. Changes, failures and charts always stay visible.
 - **Update notices.** Admins see "Update available" in the sidebar when a newer release is out. **Admin > Updates** has the
   release notes and the backup and install commands to paste on the host. Tether asks GitHub twice a day; that can be
@@ -57,6 +63,9 @@ what each kind of version bump means.
   is now empty by default. Chats that already use an alias keep it until someone picks another model.
 - Switching a chat from *Auto* to *Approve* or *Read-only* now applies to the very next command. Before, commands the
   agent had already lined up still ran under the old mode.
+- The chat keeps up to 200,000 characters of a command's output for people to read; it used to cut the middle out at
+  40,000. The model gets less than before.
+- The agent sees when each message was sent instead of a clock in its instructions.
 - Unsent text and files stay with the chat they were written in instead of following you to the next one.
 - When you edit a command before approving it, the chat, the export and the ticket note show the command that
   ran, and the agent is told that it was edited. Before, they showed the agent's original command.
@@ -65,6 +74,7 @@ what each kind of version bump means.
 
 - After a dropped connection, the chat page catches up with everything it missed, including a half-written reply.
   Two tabs on the same chat show the same messages, and a message sent while disconnected goes out on reconnecting.
+- Connections to Anthropic and Hatz are closed after each call instead of being left to the garbage collector.
 - After **Stop the agent**, each command is recorded as what happened to it: finished, cut off part-way, or never
   started. Before, all commands of that step were stored as interrupted, even ones that had finished. The command that
   was cut off now also has an audit row, and a half-written answer is kept.

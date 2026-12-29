@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, workflows
-from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, runners, stored_messages, watchers
+from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, record_usage, runners, stored_messages, watchers
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
@@ -603,6 +603,11 @@ def _check_setting(k: str, v: Any) -> Any:
     if k == "update_check":
         if not isinstance(v, bool):
             raise HTTPException(400, "update_check must be true or false")
+        return v
+    if k in ("compact_tokens", "output_chars"):
+        low, high = {"compact_tokens": (20_000, 2_000_000), "output_chars": (4_000, 60_000)}[k]
+        if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
+            raise HTTPException(400, f"{k} must be a whole number between {low:,} and {high:,}")
         return v
     if k == "compact_at":
         try:
@@ -1525,8 +1530,7 @@ async def ticket_note(cid: int, user=Operator):
     except Exception as e:
         log.warning("Ticket note for chat %s failed: %s: %s", cid, type(e).__name__, e)
         raise HTTPException(502, "The model didn't answer. Try again, or pick another model for this chat.")
-    db.ex("INSERT INTO usage(ts,conversation_id,model,input_tokens,output_tokens,user_id,provider) VALUES(?,?,?,?,?,?,?)",
-          (db.now(), cid, model, reply.input_tokens, reply.output_tokens, user["id"], conn["kind"]))
+    record_usage(cid, conn, model, reply, user["id"])
     note = "".join(b.get("text", "") for b in reply.content if b.get("type") == "text").strip()
     return {"note": note, "model": model}
 
@@ -1841,7 +1845,7 @@ def usage_by_user(days: int = 30, user=Admin):
     since = time.time() - days * 86400
     users = db.q("SELECT id, username, display_name, role, disabled, last_login FROM users ORDER BY username")
     tok = {r["user_id"]: r for r in db.q(
-        "SELECT user_id, SUM(input_tokens) AS input, SUM(output_tokens) AS output, COUNT(*) AS calls "
+        "SELECT user_id, SUM(input_tokens) AS input, SUM(cached_tokens) AS cached, SUM(output_tokens) AS output, COUNT(*) AS calls "
         "FROM usage WHERE ts>? GROUP BY user_id", (since,))}
     convs = {r["owner_id"]: r["n"] for r in db.q(
         "SELECT owner_id, COUNT(*) AS n FROM conversations WHERE created_at>? GROUP BY owner_id", (since,))}
@@ -1855,14 +1859,14 @@ def usage_by_user(days: int = 30, user=Admin):
     for u in users:
         t = tok.get(u["id"]) or {}
         c = cmds.get(u["username"]) or {}
-        rows.append({**u, "input_tokens": t.get("input") or 0, "output_tokens": t.get("output") or 0,
+        rows.append({**u, "input_tokens": t.get("input") or 0, "cached_tokens": t.get("cached") or 0, "output_tokens": t.get("output") or 0,
                      "model_calls": t.get("calls") or 0, "conversations": convs.get(u["id"], 0),
                      "commands": c.get("n") or 0, "denied": c.get("denied") or 0, "live_sessions": live.get(u["id"], 0)})
     day = "strftime('%Y-%m-%d', ts, 'unixepoch')"
     return {
         "users": rows,
         "by_model": db.q("SELECT COALESCE(u.username,'(before per-user usage)') AS username, g.provider, g.model, "
-                         "SUM(g.input_tokens) AS input, SUM(g.output_tokens) AS output, COUNT(*) AS calls "
+                         "SUM(g.input_tokens) AS input, SUM(g.cached_tokens) AS cached, SUM(g.output_tokens) AS output, COUNT(*) AS calls "
                          "FROM usage g LEFT JOIN users u ON u.id=g.user_id WHERE g.ts>? "
                          "GROUP BY g.user_id, g.provider, g.model ORDER BY input+output DESC", (since,)),
         "tokens_by_day": db.q(f"SELECT {day} AS day, SUM(input_tokens) AS input, SUM(output_tokens) AS output "

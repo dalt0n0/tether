@@ -90,7 +90,7 @@ export function useChat(cid: number | null, on: (ev: any) => void) {
   const [active, setActive] = useState<Record<string, number>>({}); // tool_use_id -> started, in this browser's clock (ms)
   const [liveModel, setLiveModel] = useState("");
   const [sending, setSending] = useState<Outgoing[]>([]);
-  const [tokens, setTokens] = useState({ in: 0, out: 0 });
+  const [tokens, setTokens] = useState({ in: 0, cached: 0, out: 0 });
   const [link, setLink] = useState<"connecting" | "on" | "lost">("connecting");
   const ws = useRef<WebSocket | null>(null);
   const ready = useRef(false); // the snapshot has arrived, so messages can go straight out
@@ -198,7 +198,7 @@ export function useChat(cid: number | null, on: (ev: any) => void) {
           ? { ...t, status: "done", result: ev.output, is_error: ev.is_error, meta: ev } : t)));
         break;
       case "usage":
-        setTokens((t) => ({ in: t.in + (ev.input_tokens || 0), out: t.out + (ev.output_tokens || 0) }));
+        setTokens((t) => ({ in: t.in + (ev.input_tokens || 0), cached: t.cached + (ev.cached_tokens || 0), out: t.out + (ev.output_tokens || 0) }));
         break;
       case "notice":
         setItems((its) => [...its, { kind: "notice", text: ev.text }]);
@@ -225,7 +225,7 @@ export function useChat(cid: number | null, on: (ev: any) => void) {
     setPlan([]);
     setActive({});
     setLiveModel("");
-    setTokens({ in: 0, out: 0 });
+    setTokens({ in: 0, cached: 0, out: 0 });
     setLink("connecting");
     ready.current = false;
     setSending(cid ? outbox.get(cid) || [] : []);

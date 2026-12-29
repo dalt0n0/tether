@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 
 SUMMARY_OPEN = "<earlier_conversation_summary>"
@@ -45,8 +46,29 @@ Short sentences, past tense, no filler. Only state what the transcript and the c
 engineer denied were not run: mention them only if they matter."""
 
 
-def _clip(text: str, n: int) -> str:
+def cut(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n // 2] + f"\n[... {len(text) - n:,} characters cut ...]\n" + text[-n // 2:]
+
+
+HOST_HEADER = re.compile(r"(?m)^(?====== .+ =====$)")
+
+
+def clip_output(text: str, limit: int) -> str:
+    """What the model reads of a long tool result: its start and its end, cut between lines. Every later step sends it
+    again, so a huge one is costly. The engineer still sees it. Several servers' results share the limit."""
+    if len(text) <= limit:
+        return text
+    parts = HOST_HEADER.split(text)
+    if 2 < len(parts) <= 21 and len(parts[0]) < limit and re.search(r"(?m)^\[ran on \d+ servers; ", parts[0]):
+        each = max(2000, limit // (len(parts) - 1))
+        return parts[0] + "".join(clip_output(p, each) for p in parts[1:])
+    head, tail = text[: limit * 6 // 10], text[len(text) - limit * 4 // 10:]
+    if "\n" in head[len(head) // 2:]:
+        head = head[: head.rfind("\n")]
+    if "\n" in tail[: len(tail) // 2]:
+        tail = tail[tail.find("\n") + 1:]
+    return (f"{head}\n[... {len(text) - len(head) - len(tail):,} characters left out here. The engineer can see it. "
+            f"If you need this part, run a narrower command: filter, select fewer properties or use -First/-Skip ...]\n{tail}")
 
 
 def transcript(messages: list[dict], tools_meta: dict | None = None, result_chars: int = 2500) -> str:
@@ -91,7 +113,7 @@ def transcript(messages: list[dict], tools_meta: dict | None = None, result_char
                 text = "\n".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")
                 status = "NOT RUN" if meta.get("skipped") else "FAILED OR DENIED" if b.get("is_error") else "OK"
                 decision = f", {meta['decision']}" if meta.get("decision") else ""
-                out.append(f"RESULT ({status}{decision}):\n{_clip(text, result_chars)}")
+                out.append(f"RESULT ({status}{decision}):\n{cut(text, result_chars)}")
             elif t == "server_tool_use":
                 out.append(f"AGENT SEARCHED THE WEB: {(b.get('input') or {}).get('query', '')}")
     return "\n\n".join(out)

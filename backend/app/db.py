@@ -108,6 +108,9 @@ MIGRATIONS = [
     ("mcp_servers", "owner_id", "INTEGER"),  # NULL = shared (admin-managed)
     ("usage", "user_id", "INTEGER"),
     ("usage", "provider", "TEXT"),
+    # Parts of input_tokens: read from the provider's prompt cache, and written to it.
+    ("usage", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
     # Several servers per chat (JSON list of host ids); host_id stays the first of them, the default target.
     ("conversations", "host_ids", "TEXT"),
     # Compaction: a summary of the first summary_count messages stands in for them when the model is called.
