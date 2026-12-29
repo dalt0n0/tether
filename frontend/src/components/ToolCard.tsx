@@ -1,5 +1,6 @@
 import { useState } from "react";
 import Chart from "./Chart";
+import { Elapsed } from "./Dock";
 import Icon from "./Icon";
 
 export interface ToolItem {
@@ -10,7 +11,7 @@ export interface ToolItem {
   result?: string;
   is_error?: boolean;
   meta?: any;
-  status?: "running" | "awaiting" | "done";
+  status?: "next" | "running" | "awaiting" | "done"; // next: lined up behind the step that is running
 }
 
 export interface Approval {
@@ -64,6 +65,7 @@ const LABEL: Record<string, string> = {
   list_hosts: "List servers",
   render_chart: "Chart",
   fetch_url: "Fetch page",
+  update_plan: "Plan",
   web_search: "Web search",
 };
 
@@ -78,6 +80,7 @@ export function nodeFor(t: ToolItem): { node: string; step: string } {
   const m = t.meta || {};
   const denied = t.is_error && (m.decision === "denied" || String(m.decision || "").startsWith("denied") || String(m.decision || "").startsWith("read-only"));
   if (t.status === "awaiting") return { node: "wait", step: "open" };
+  if (t.status === "next" || m.skipped || m.stopped) return { node: "note", step: "" };
   if (t.result === undefined) return { node: "running", step: "lit" };
   if (t.is_error) return { node: "fault", step: denied ? "" : "fault-step" };
   if (t.name.startsWith("mcp__") || t.name === "web_search" || t.name === "fetch_url") return { node: "ext", step: "" };
@@ -150,13 +153,13 @@ export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
           </button>
         </div>
       </div>
-      <div className="hint">The message box comes back once this is decided.</div>
     </div>
   );
 }
 
-export default function ToolCard({ t }: { t: ToolItem }) {
+export default function ToolCard({ t, since, onStop }: { t: ToolItem; since?: number; onStop?: () => void }) {
   const [open, setOpen] = useState(false);
+  const [stopping, setStopping] = useState(false);
   if (t.name === "render_chart") return <Chart spec={t.input} />;
   const m = t.meta || {};
   const isShell = t.name === "remote_powershell";
@@ -165,7 +168,10 @@ export default function ToolCard({ t }: { t: ToolItem }) {
   const line = isShell ? command : t.name === "web_search" ? t.input?.query : t.name === "fetch_url" ? t.input?.url : JSON.stringify(t.input || {});
   const state =
     t.status === "awaiting" ? <span className="warn">waiting for approval</span>
-    : t.result === undefined ? <span className="ok">running</span>
+    : t.status === "next" ? <span>up next</span>
+    : t.result === undefined ? <span className="ok">{stopping ? "stopping" : "running"} {since && <Elapsed since={since} />}</span>
+    : m.skipped ? <span>{m.decision === "skipped" ? "not run: you sent a message first" : "not run"}</span>
+    : m.stopped ? <span className="warn">you stopped this</span>
     : t.is_error ? <span className="danger-text">{m.decision && !/^approved|^auto/.test(m.decision) ? m.decision : "failed"}</span>
     : m.decision && m.decision !== "auto (read-only)" && m.decision !== "auto" ? <span>{m.decision}</span> : null;
   return (
@@ -180,6 +186,8 @@ export default function ToolCard({ t }: { t: ToolItem }) {
           {m.duration_ms !== undefined && <span>{(m.duration_ms / 1000).toFixed(1)} s</span>}
         </span>
       </div>
+      {onStop && <button className="btn small tool-stop" disabled={stopping} title="Stop only this command. The agent carries on with the rest."
+        onClick={() => { setStopping(true); onStop(); }}><Icon name="stop" size={13} /> Stop this command</button>}
       {open && (
         <div className="tool-body">
           {isShell && t.input?.purpose && <div className="small muted">{t.input.purpose}</div>}

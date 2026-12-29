@@ -8,6 +8,19 @@ what each kind of version bump means.
 
 ### Added
 
+- **Send messages while the agent works.** The message box stays open during commands and approvals. A message sent
+  mid-task waits above it, where you can edit or remove it, and the agent reads it as soon as the current command
+  finishes. Commands it had lined up after that one are skipped, so a correction is read before anything else runs.
+  A message never approves a command. If you stop the agent, a turn fails or Tether restarts, waiting messages are
+  kept and only go out when you press **Send now**.
+- **Plan.** For longer work the agent keeps a short checklist above the message box, with the step it is on. It is a
+  display only: every command still goes through the chat's approval mode.
+- **Stop this command** ends the command that is running and lets the agent carry on. **Stop the agent** still ends
+  the whole task. Running commands show their elapsed time.
+- **See which chats need you.** The chat list marks chats that are working, waiting for approval, finished or failed;
+  the sidebar and the browser tab show when an approval is waiting. **Settings > Account > Alerts on this browser**
+  adds desktop alerts while Tether is open in a tab. No outside notification service is involved.
+- More than three read-only steps in a row fold into one line. Changes, failures and charts always stay visible.
 - **Update notices.** Admins see "Update available" in the sidebar when a newer release is out. **Admin > Updates** has the
   release notes and the backup and install commands to paste on the host. Tether asks GitHub twice a day; that can be
   turned off there. It never installs anything itself.
@@ -42,11 +55,19 @@ what each kind of version bump means.
   no longer fall back to `sonnet`. A new chat starts on the admin's default model, which is now saved together
   with its connection, or else on the first model of the first connection its person can use. `DEFAULT_MODEL`
   is now empty by default. Chats that already use an alias keep it until someone picks another model.
+- Switching a chat from *Auto* to *Approve* or *Read-only* now applies to the very next command. Before, commands the
+  agent had already lined up still ran under the old mode.
+- Unsent text and files stay with the chat they were written in instead of following you to the next one.
 - When you edit a command before approving it, the chat, the export and the ticket note show the command that
   ran, and the agent is told that it was edited. Before, they showed the agent's original command.
 
 ### Fixed
 
+- After a dropped connection, the chat page catches up with everything it missed, including a half-written reply.
+  Two tabs on the same chat show the same messages, and a message sent while disconnected goes out on reconnecting.
+- After **Stop the agent**, each command is recorded as what happened to it: finished, cut off part-way, or never
+  started. Before, all commands of that step were stored as interrupted, even ones that had finished. The command that
+  was cut off now also has an audit row, and a half-written answer is kept.
 - The connect command now checks that it downloaded Tether's script before running it. When a web filter or proxy
   answers in Tether's place (a block or sign-in page), it runs nothing and shows what answered, instead of running
   the page as PowerShell and failing with parse errors.

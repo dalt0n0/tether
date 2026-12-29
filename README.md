@@ -86,6 +86,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Preview** | The **Preview** button on an approval card runs the command with `-WhatIf` first and shows what it would change, without changing anything. See [Preview](#preview-before-you-approve). |
 | **Tickets** | Paste the ticket into a chat and the agent reads it as background. **Write ticket note** turns the chat into an internal note for your PSA: findings, actions with times, rollback, follow-up. |
 | **Export** | **Export** opens a clean print layout of the chat (ticket, note, every command and its output); save it as a PDF from the browser's print dialog. |
+| **Working alongside the agent** | Send messages while it works, stop one command without ending the task, and follow its plan and your other chats at a glance. See [Working alongside the agent](#working-alongside-the-agent). |
 | **Long chats** | When a chat fills most of the model's context, Tether has the model summarise the older part and works from that summary. `/compact` does it on request. You still see the whole chat. |
 | **Attachments** | Attach images, PDFs, Word, Excel, PowerPoint and text files (logs, scripts, CSV, `.reg` exports) with the paperclip, by pasting a screenshot, or by dropping them on the message box. See [Attaching files](#attaching-files). |
 | **Model selector** | Lists the models of every connection you can use, grouped by connection and searchable. Each chat remembers its connection and model. New chats start on the default an admin picks under *Agent settings*, or else on the first model of the first connection you can use. |
@@ -447,6 +448,27 @@ Mocks and tests:
 - OAuth MCP mock: `uvicorn tests.mock_oauth_mcp:app --port 9100`.
 - Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
+
+## Working alongside the agent
+
+**Messages while it works.** Type and send at any time. The message waits above the message box until the current
+command finishes, then the agent reads it before doing anything else: commands it had lined up are skipped, and it
+decides again with your message in hand. Until then you can edit or remove it. Up to 10 messages can wait.
+
+- A message is never an approval. If a command is waiting for one, the message is read after you decide.
+- After **Stop the agent**, an error or a restart of Tether, waiting messages are kept but not sent. **Send now** sends
+  them.
+
+**Stopping.** *Stop this command* cancels the running command on the server; the agent sees the output so far, is told
+you stopped it, and carries on. *Stop the agent* cancels it and ends the task. A cancelled command may have done part of
+its work, and the chat and the audit log say so.
+
+**Plan.** For work of several steps the agent shows a checklist and ticks it off. It comes from the model, so treat it as
+a progress note: the commands and their results in the chat are the record. Smaller models may keep it less carefully.
+
+**Alerts.** The chat list, the sidebar and the browser tab show which chats are working or need an approval. Desktop
+alerts are off until you turn them on under **Settings > Account**, per browser. They need HTTPS and an open Tether tab,
+and show only the chat's name.
 
 ## Several servers in one chat
 

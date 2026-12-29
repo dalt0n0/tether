@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, workflows
-from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, runners
+from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, runners, stored_messages, watchers
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
@@ -1397,7 +1397,9 @@ def list_conversations(all: bool = False, owner: int | None = None, user=User):
     else:
         rows = db.q(sql + "WHERE c.owner_id=? ORDER BY c.updated_at DESC LIMIT 300", (user["id"],))
     for r in rows:
-        r["running"] = runners.runners.get(r["id"]).running if r["id"] in runners.runners else False
+        live = runners.runners.get(r["id"])
+        r["running"] = bool(live and live.running)
+        r["waiting"] = bool(live and live.pending)
         r["mine"] = r["owner_id"] == user["id"]
     return [_conv_out(r) for r in rows]
 
@@ -1412,16 +1414,13 @@ async def create_conversation(body: ConvIn, user=Operator):
 
 
 @app.get("/api/conversations/{cid}")
-def get_conversation(cid: int, user=User):
+def get_conversation(cid: int, messages: bool = True, user=User):
     c = db.one("SELECT c.*, h.name AS host_name, u.username AS owner FROM conversations c "
                "LEFT JOIN hosts h ON h.id=c.host_id LEFT JOIN users u ON u.id=c.owner_id WHERE c.id=?", (cid,))
     if not c or not _may_read(c, user):
         raise HTTPException(404)
-    msgs = db.q("SELECT id, role, content, meta, created_at FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
-    for m in msgs:
-        m["content"] = json.loads(m["content"])
-        m["meta"] = json.loads(m["meta"] or "{}")
-    return {**_conv_out(c), "mine": c["owner_id"] == user["id"], "messages": msgs}
+    # The chat page leaves the messages out: they arrive with its live connection's snapshot.
+    return {**_conv_out(c), "mine": c["owner_id"] == user["id"], **({"messages": stored_messages(cid)} if messages else {})}
 
 
 def _own_conversation(cid: int, user: dict) -> dict:
@@ -1482,6 +1481,7 @@ async def delete_conversation(cid: int, user=Operator):
         await r.stop()
         runners.drop(cid)
     db.ex("DELETE FROM messages WHERE conversation_id=?", (cid,))
+    db.ex("DELETE FROM queued_messages WHERE conversation_id=?", (cid,))
     db.ex("DELETE FROM attachments WHERE conversation_id=?", (cid,))
     db.ex("DELETE FROM conversations WHERE id=?", (cid,))
     whose = "" if c["owner_id"] == user["id"] else f" (owned by {c['owner'] or 'a deleted user'})"
@@ -1619,23 +1619,37 @@ async def ws_conversation(ws: WebSocket, cid: int):
             owner = conv["owner_id"] == user["id"]
             t = msg.get("type")
             try:
-                if t in ("user_message", "approval", "stop", "preview", "compact") and not (owner and has_role(user, "operator")):
+                if not (owner and has_role(user, "operator")):  # everything a page can send acts on the chat
                     await ws.send_json({"type": "error", "message": "Only the person who started this chat can use it."})
                     continue
                 files = msg.get("attachments") or []
                 if t == "user_message" and isinstance(msg.get("text"), str) and (msg["text"].strip() or files):
-                    if len(msg["text"]) > MAX_PROMPT:
-                        await ws.send_json({"type": "error", "message": f"Messages are limited to {MAX_PROMPT:,} characters."})
+                    nonce = msg["nonce"] if isinstance(msg.get("nonce"), str) and len(msg["nonce"]) <= 64 else None
+                    if nonce and nonce in runner.accepted:  # sent again after a dropped connection; it did arrive
+                        await ws.send_json({"type": "accepted", "nonce": nonce})
                         continue
-                    if runner.running:
-                        await ws.send_json({"type": "error", "message": "The agent is already working in this conversation."})
-                        continue
+                    refs = []
                     try:
+                        if len(msg["text"]) > MAX_PROMPT:
+                            raise ValueError(f"Messages are limited to {MAX_PROMPT:,} characters.")
                         refs = attachments.claim(files, user["id"], cid) if files else []
-                    except attachments.AttachmentError as e:
-                        await ws.send_json({"type": "error", "message": str(e)})
+                        runner.send(msg["text"], user["username"], refs, nonce)
+                    except (ValueError, RuntimeError, attachments.AttachmentError) as e:
+                        attachments.release(refs, cid, keep=True)  # not taken: still the page's to send or remove
+                        await ws.send_json({"type": "error", "message": str(e), "nonce": nonce})
+                elif t in ("queue_edit", "queue_remove") and isinstance(msg.get("id"), int):
+                    row = runner.take_back(msg["id"])
+                    if not row:
+                        await ws.send_json({"type": "error", "message": "The agent has already read that message."})
                         continue
-                    runner.submit(msg["text"], user["username"], refs)
+                    refs = json.loads(row["files"])
+                    attachments.release(refs, cid, keep=t == "queue_edit")
+                    if t == "queue_edit":  # back into the message box of the page that asked
+                        await ws.send_json({"type": "queue_returned", "text": row["text"], "files": refs})
+                elif t == "queue_send":
+                    runner.send_held(user["username"])
+                elif t == "stop_command" and isinstance(msg.get("tool_use_id"), str):
+                    runner.stop_command(msg["tool_use_id"])
                 elif t == "approval" and isinstance(msg.get("approval_id"), str):
                     fb, edited = msg.get("feedback"), msg.get("edited_command")
                     runner.resolve_approval(msg["approval_id"], {
@@ -1665,6 +1679,47 @@ async def ws_conversation(ws: WebSocket, cid: int):
 
 
 # --------------------------------------------------------------------- console ----
+@app.websocket("/ws/activity")
+async def ws_activity(ws: WebSocket):
+    """What the signed-in person's own chats are doing, for the chat list, the tab title and alerts."""
+    user = ws_user(ws)
+    if not user or not _origin_ok(ws):
+        await ws.close(code=4401)
+        return
+    token = ws.cookies.get(COOKIE)
+    await ws.accept()
+    q: asyncio.Queue = asyncio.Queue()
+    mine = watchers.setdefault(user["id"], set())
+    mine.add(q)
+    now = [r.activity() for r in runners.runners.values() if r.running]
+    chats = [{k: v for k, v in a.items() if k != "owner_id"} for a in now if a["owner_id"] == user["id"]]
+
+    async def pump():
+        await ws.send_json({"type": "activity", "chats": chats})
+        while True:
+            try:
+                ev = await asyncio.wait_for(q.get(), timeout=30)
+            except asyncio.TimeoutError:
+                ev = None
+            if not ws_user_for_token(token):  # signed out or disabled since
+                await ws.close(code=4401)
+                return
+            if ev:
+                await ws.send_json(ev)
+
+    pump_task = asyncio.create_task(pump())
+    try:
+        while True:
+            await ws.receive_text()  # nothing to say; this notices the page closing
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        pump_task.cancel()
+        mine.discard(q)
+        if not mine and watchers.get(user["id"]) is mine:
+            watchers.pop(user["id"], None)
+
+
 @app.websocket("/ws/console/{hid}")
 async def ws_console(ws: WebSocket, hid: int):
     """Direct interactive shell for the engineer. Commands typed here are audited but need no approval."""

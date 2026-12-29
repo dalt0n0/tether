@@ -41,6 +41,12 @@ CREATE INDEX IF NOT EXISTS ix_attachments_conv ON attachments(conversation_id);
 CREATE TABLE IF NOT EXISTS attachment_pages (
   attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE, page INTEGER NOT NULL, data BLOB NOT NULL,
   PRIMARY KEY (attachment_id, page));
+-- Messages sent while the agent was working and not read by it yet. held: they wait for the engineer to send
+-- them (the turn was stopped or failed, or Tether restarted), and are never picked up on their own.
+CREATE TABLE IF NOT EXISTS queued_messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, username TEXT NOT NULL, text TEXT NOT NULL,
+  files TEXT NOT NULL DEFAULT '[]', held INTEGER NOT NULL DEFAULT 0, created_at REAL);
+CREATE INDEX IF NOT EXISTS ix_queued_conv ON queued_messages(conversation_id, id);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, username TEXT, conversation_id INTEGER,
   host TEXT, tool TEXT NOT NULL, command TEXT, risk TEXT, decision TEXT NOT NULL,

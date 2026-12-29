@@ -15,6 +15,7 @@ import CommandPalette from "./components/CommandPalette";
 import MfaSetup from "./components/MfaSetup";
 import ChangePassword from "./components/ChangePassword";
 import { MeContext } from "./me";
+import { ActivityContext, useActivityFeed } from "./activity";
 
 const NAV = [
   ["/chat", "Chat", "chat"],
@@ -76,6 +77,9 @@ export default function App() {
   const nav = useNavigate();
   const loc = useLocation();
   useEffect(() => setNavOpen(false), [loc.pathname]);
+  const feed = useActivityFeed(!!me && me.role !== "viewer" && !me.must_change_password && !(me.require_mfa && !me.mfa_enabled));
+  const asking = Object.values(feed.chats).filter((c) => c.state === "waiting").length;
+  const askingMark = asking > 0 && <span className="nav-count" aria-label={`${asking} waiting for your approval`}>{asking}</span>;
 
   const load = () => api("/api/me").then(setMe).catch(() => setMe(null));
   useEffect(() => {
@@ -113,10 +117,12 @@ export default function App() {
   if (printing) return <MeContext.Provider value={me}><PrintChat id={Number(printing[1])} /></MeContext.Provider>;
   return (
     <MeContext.Provider value={me}>
+    <ActivityContext.Provider value={feed}>
     <div className="shell">
       <header className="topbar">
         <button className="btn ghost small" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><Icon name="menu" size={18} /></button>
         <Mark size={20} /> <b>Tether</b>
+        {askingMark}
       </header>
       {navOpen && <div className="nav-scrim" onClick={() => setNavOpen(false)} />}
       <aside className={"nav" + (navOpen ? " open" : "")}>
@@ -127,6 +133,7 @@ export default function App() {
           <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
             <Icon name={icon} size={17} />
             {label}
+            {to === "/chat" && askingMark}
           </NavLink>
         ))}
         {me.role !== "viewer" && <LiveSessions />}
@@ -176,6 +183,7 @@ export default function App() {
       </main>
       <CommandPalette />
     </div>
+    </ActivityContext.Provider>
     </MeContext.Provider>
   );
 }

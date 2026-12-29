@@ -317,6 +317,20 @@ def claim(ids: list, owner_id: int, conversation_id: int) -> list[dict]:
     return refs
 
 
+def release(refs: list, conversation_id: int, keep: bool) -> None:
+    """The files of a message taken back before the agent read it: loose again so they can be sent (keep), or gone.
+    A file that an earlier message in the chat also uses stays as it is."""
+    for r in refs:
+        if db.one("SELECT 1 AS x FROM messages WHERE conversation_id=? AND instr(content, ?) > 0 "
+                  "UNION SELECT 1 FROM queued_messages WHERE conversation_id=? AND instr(files, ?) > 0",
+                  (conversation_id, r["id"], conversation_id, r["id"])):
+            continue
+        if keep:
+            db.ex("UPDATE attachments SET conversation_id=NULL, created_at=? WHERE id=?", (db.now(), r["id"]))
+        else:
+            db.ex("DELETE FROM attachments WHERE id=? AND conversation_id=?", (r["id"], conversation_id))
+
+
 # ---------------------------------------------------------------- model input ----
 def _file_text(row: dict, rendered: list[int] | None = None) -> str:
     label = {"pdf": "PDF", "document": "document", "text": "file"}.get(row["kind"], "file")

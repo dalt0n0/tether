@@ -132,8 +132,29 @@ class AgentSession:
         if fut and not fut.done():
             fut.set_result(msg)
 
+    async def _my_turn(self, cancel: asyncio.Event | None) -> bool:
+        """Take the session's lock once earlier commands are done. False if cancelled while waiting for them."""
+        if not cancel:
+            await self.lock.acquire()
+            return True
+        got, stop = asyncio.ensure_future(self.lock.acquire()), asyncio.ensure_future(cancel.wait())
+        keep = False
+        try:
+            await asyncio.wait({got, stop}, return_when=asyncio.FIRST_COMPLETED)
+            keep = got.done() and not cancel.is_set()
+            return keep
+        finally:
+            stop.cancel()
+            if not keep:
+                if got.done() and not got.cancelled():
+                    self.lock.release()
+                else:
+                    got.cancel()
+
     async def run(self, command: str, timeout: int, cancel: asyncio.Event | None, by: str) -> ExecResult:
-        async with self.lock:
+        if not await self._my_turn(cancel):
+            return ExecResult("", False, 1, None, 0, cancelled=True, note="stopped before it started; nothing was run")
+        try:
             if self.closed.is_set():
                 raise ConnectionError("session ended")
             self.last_used = time.time()
@@ -171,6 +192,8 @@ class AgentSession:
             finally:
                 self.pending.pop(cid, None)
                 self.last_used = time.time()
+        finally:
+            self.lock.release()
         out = str(msg.get("output") or "")[:MAX_OUTPUT]
         n = int(msg.get("error_count") or 0)
         ex = msg.get("exit_code")

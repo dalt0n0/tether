@@ -3,6 +3,7 @@ import { api } from "../api";
 import MfaSetup from "../components/MfaSetup";
 import { Connections } from "../components/Providers";
 import { useMe } from "../me";
+import { alertsOn, alertsPossible, setAlerts } from "../activity";
 import McpPage from "./Mcp";
 
 function TwoFactor() {
@@ -30,6 +31,27 @@ function TwoFactor() {
         </div>
       )}
       {me.mfa_enabled && me.require_mfa && <div className="muted small">Required on this server.</div>}
+    </div>
+  );
+}
+
+function Alerts() {
+  const { can } = useMe();
+  const [on, setOn] = useState(alertsOn());
+  const [blocked, setBlocked] = useState(alertsPossible() && Notification.permission === "denied");
+  if (!can("operator")) return null;
+  return (
+    <div className="card">
+      <h3>Alerts on this browser {on ? <span className="pill green">on</span> : <span className="pill">off</span>}</h3>
+      <div className="small">A desktop alert when one of your chats needs an approval, hits an error, or finishes something that took a while, unless you already have that chat in front of you. It shows the chat's name, never commands or output. Tether has to be open in a tab; nothing goes through an outside service.</div>
+      {!alertsPossible() ? <div className="muted small">This browser only allows alerts from pages opened over HTTPS.</div>
+        : blocked ? <div className="muted small">Notifications are blocked for this site. Allow them in the browser's site settings, then reload this page.</div>
+        : on ? <button className="btn" onClick={() => { setAlerts(false); setOn(false); }}>Turn off</button>
+        : <button className="btn primary" onClick={async () => {
+            const p = await Notification.requestPermission();
+            setBlocked(p === "denied");
+            if (p === "granted") { setAlerts(true); setOn(true); }
+          }}>Turn on</button>}
     </div>
   );
 }
@@ -85,7 +107,7 @@ export default function SettingsPage() {
           <button className={tab === "mcp" ? "on" : ""} onClick={() => setTab("mcp")}>My MCP servers</button>
         </div>
       </div>
-      {tab === "account" && <Account />}
+      {tab === "account" && <><Alerts /><Account /></>}
       {tab === "provider" && <MyProvider />}
       {tab === "mcp" && <McpPage scope="personal" embedded />}
     </div>

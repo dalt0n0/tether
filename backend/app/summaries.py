@@ -28,6 +28,8 @@ NOTE_SYSTEM = (
     "You write internal ticket notes for an MSP. The note goes into a PSA ticket (ConnectWise, Autotask, Halo) "
     "for other engineers and for billing. Plain text only: no Markdown tables, no headings with #, no bold.")
 
+COMPACTING = "Summarising the earlier part of this chat to save context…"
+
 NOTE_INSTRUCTIONS = """Write the ticket note for the work in the transcript below, using these sections:
 
 Issue: one or two sentences, in the client's terms.
@@ -49,7 +51,8 @@ def _clip(text: str, n: int) -> str:
 
 def transcript(messages: list[dict], tools_meta: dict | None = None, result_chars: int = 2500) -> str:
     """A plain-text rendering of stored messages: what was said, each tool call, and its (clipped) result."""
-    out = []
+    out: list[str] = []
+    hidden: set = set()
     tools_meta = tools_meta or {}
     for m in messages:
         for b in m.get("content") or []:
@@ -64,23 +67,29 @@ def transcript(messages: list[dict], tools_meta: dict | None = None, result_char
                 out.append(f"{who}: {text.strip()}")
             elif t == "attachment":
                 out.append(f"ENGINEER ATTACHED: {b.get('name')} ({b.get('kind')})")
+            elif t == "tool_use" and b.get("name") == "update_plan":
+                hidden.add(b.get("id"))  # what the agent meant to do is not a record of what was done
             elif t == "tool_use":
                 inp = b.get("input") or {}
                 if b.get("name") == "remote_powershell":
                     where = ", ".join(inp["hosts"]) if isinstance(inp.get("hosts"), list) else inp.get("host") or "attached server"
                     ran = (tools_meta.get(b.get("id")) or {}).get("command")
-                    if ran:
+                    if (tools_meta.get(b.get("id")) or {}).get("skipped"):
+                        out.append(f"AGENT PROPOSED on {where}, but it was not run:\n{inp.get('command', '')}")
+                    elif ran:
                         out.append(f"AGENT PROPOSED on {where} ({inp.get('purpose', '')}):\n{inp.get('command', '')}\n"
                                    f"THE ENGINEER EDITED IT AND RAN:\n{ran}")
                     else:
                         out.append(f"AGENT RAN on {where} ({inp.get('purpose', '')}):\n{inp.get('command', '')}")
                 else:
                     out.append(f"AGENT CALLED {b.get('name')}: {json.dumps(inp)[:600]}")
+            elif t == "tool_result" and b.get("tool_use_id") in hidden:
+                continue
             elif t == "tool_result":
                 meta = tools_meta.get(b.get("tool_use_id")) or {}
                 c = b.get("content")
                 text = "\n".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")
-                status = "FAILED OR DENIED" if b.get("is_error") else "OK"
+                status = "NOT RUN" if meta.get("skipped") else "FAILED OR DENIED" if b.get("is_error") else "OK"
                 decision = f", {meta['decision']}" if meta.get("decision") else ""
                 out.append(f"RESULT ({status}{decision}):\n{_clip(text, result_chars)}")
             elif t == "server_tool_use":

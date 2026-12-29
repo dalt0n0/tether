@@ -94,6 +94,7 @@ export interface Conversation {
   mine?: boolean;
   updated_at: number;
   running?: boolean;
+  waiting?: boolean; // an approval is open
 }
 
 export const fmtTime = (ts: number) =>

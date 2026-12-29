@@ -9,6 +9,7 @@ import secrets
 import socket
 import time
 import traceback
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -25,6 +26,13 @@ from .settings import settings
 MODES = ("approve", "auto", "readonly")
 MAX_TOOL_RESULT = 40_000
 MAX_HOSTS_PER_CALL = 20
+MAX_QUEUED = 10  # messages waiting for the agent in one chat
+PLAN_STATES = ("todo", "doing", "done")
+SHOWS_ONLY = ("render_chart", "update_plan")  # touch nothing: fine to run even when a new message is waiting
+STOPPED_ONE = ("The engineer stopped this command and wants you to carry on without it. It may have done part of its "
+               "work. Don't run it again unless they ask.")
+SKIPPED = ("Not run: the engineer sent a new message before this started. Read it first, then decide whether this is "
+           "still needed.")
 
 DEFAULTS = {
     "auto_approve_readonly": True,
@@ -125,6 +133,23 @@ BUILTIN_TOOLS = [
         },
     },
     {
+        "name": "update_plan",
+        "description": (
+            "Show the engineer a short checklist of the work, and keep it current. Use it when the work takes three or "
+            "more steps; skip it for quick questions. Send the whole list each time, in the same reply as your next "
+            "command rather than on its own. Mark a step done only when it really is, and keep one step at 'doing'. It "
+            "is only a display: it runs nothing and approves nothing."),
+        "input_schema": {
+            "type": "object",
+            "properties": {"steps": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "A few words, such as: Check the app pool."},
+                               "status": {"type": "string", "enum": list(PLAN_STATES)}},
+                "required": ["text", "status"]}}},
+            "required": ["steps"],
+        },
+    },
+    {
         "name": "fetch_url",
         "description": "Fetch a web page or API (GET) and return its text, e.g. vendor docs or a KB article.",
         "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
@@ -219,7 +244,23 @@ def _strip_html(html: str) -> str:
 
 
 # ---------------------------------------------------------------------- runner ----
+def clean_plan(steps: Any) -> list[dict]:
+    """The model's checklist, trimmed to what the page shows."""
+    out = []
+    for s in steps[:20] if isinstance(steps, list) else []:
+        text = str(s.get("text") or "").strip()[:200] if isinstance(s, dict) else ""
+        if text:
+            out.append({"text": text, "status": s.get("status") if s.get("status") in PLAN_STATES else "todo"})
+    return out
+
+
+# Open pages that want to know when any of a person's chats starts, waits for approval or ends: owner id -> queues.
+watchers: dict[int, set[asyncio.Queue]] = {}
+
+
 class ConversationRunner:
+    """One chat's agent. The server owns the run; every open page mirrors it from a snapshot and the events after."""
+
     def __init__(self, conv_id: int) -> None:
         self.conv_id = conv_id
         self.subscribers: set[asyncio.Queue] = set()
@@ -227,11 +268,21 @@ class ConversationRunner:
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_events: dict[str, dict] = {}
         self.allow_always: set[str] = set()
-        self.cancel_event = asyncio.Event()
-        self.turn_events: list[dict] = []
         self.messages: list[dict] | None = None
         self.username = ""
         self.tier = "strong"  # Auto model: which of the pair this turn is on
+        self.tool_cancel = asyncio.Event()  # stops the command that is running now, not the turn
+        # What a page needs beyond the stored messages, kept in step by _mirror().
+        self.live = ""  # the reply being written
+        self.model = ""  # Auto: the model working right now
+        self.plan: list[dict] = []
+        self.active: dict[str, float] = {}  # tool_use_id -> when it started running
+        self.notices: list[dict] = []  # this turn's notices, each with the number of messages before it
+        self.previews: dict[str, dict] = {}
+        # The step in hand: finished tool results not stored yet, and the call a stop cut off.
+        self.finished: tuple[list[dict], dict] = ([], {})
+        self.cut_off = ""
+        self.accepted: deque[str] = deque(maxlen=200)  # ids of messages taken from pages, so a resend isn't doubled
 
     # ---- plumbing
     @property
@@ -246,15 +297,49 @@ class ConversationRunner:
 
     def emit(self, ev: dict) -> None:
         ev.setdefault("conversation_id", self.conv_id)
-        if ev["type"] not in ("text_delta",):
-            self.turn_events.append(ev)
+        self._mirror(ev)
         for q in list(self.subscribers):
             q.put_nowait(ev)
 
+    def _mirror(self, ev: dict) -> None:
+        t = ev["type"]
+        if t == "text_delta":
+            self.live += ev["text"]
+        elif t in ("assistant_message", "discard_live"):
+            self.live = ""
+        elif t == "model_start":
+            self.model = ev["model"] if ev.get("tier") else ""
+        elif t in ("notice", "error"):
+            self.notices.append({"text": ev.get("text") or ev.get("message") or "", "error": t == "error",
+                                 "after": len(self.messages or [])})
+        elif t == "compacted":  # the marker at the cut says it now
+            self.notices = [n for n in self.notices if n["text"] != summaries.COMPACTING]
+        elif t in ("preview_start", "preview_result"):
+            self.previews[ev["approval_id"]] = {"loading": t == "preview_start",
+                                                **{k: ev[k] for k in ("results", "error", "command") if k in ev}}
+
     def snapshot(self) -> dict:
-        """State a newly connected browser needs to catch up with a running turn."""
-        return {"type": "snapshot", "running": self.running, "events": self.turn_events if self.running else [],
-                "pending_approvals": list(self.pending_events.values())}
+        """Everything a page needs to show this chat as it is now. The events that follow continue from here."""
+        c = db.one("SELECT summary_count FROM conversations WHERE id=?", (self.conv_id,)) or {}
+        return {"type": "snapshot", "running": self.running, "messages": stored_messages(self.conv_id),
+                "summary_count": c.get("summary_count") or 0, "live": self.live, "model": self.model,
+                "plan": self.plan, "active": self.active, "now": time.time(),
+                "notices": self.notices, "previews": self.previews, "queue": self.queue(),
+                "accepted": list(self.accepted), "pending_approvals": list(self.pending_events.values())}
+
+    def activity(self, state: str | None = None, **extra) -> dict:
+        c = db.one("SELECT title, owner_id FROM conversations WHERE id=?", (self.conv_id,)) or {}
+        state = state or ("waiting" if self.pending else "running" if self.running else "idle")
+        return {"type": "chat", "id": self.conv_id, "title": c.get("title") or "", "state": state,
+                "owner_id": c.get("owner_id"), **extra}
+
+    def _announce(self, state: str | None = None, **extra) -> None:
+        """Tell the owner's open pages what this chat is doing."""
+        if not watchers:
+            return
+        ev = self.activity(state, **extra)
+        for q in list(watchers.get(ev.pop("owner_id"), ())):
+            q.put_nowait(ev)
 
     def _load(self) -> list[dict]:
         if self.messages is None:
@@ -263,14 +348,33 @@ class ConversationRunner:
             self._repair()
         return self.messages
 
-    def _repair(self) -> None:
-        """Make sure every tool_use has a tool_result (e.g. after a crash or a stop)."""
+    def _repair(self, stopped: bool = False) -> None:
+        """Make sure every tool_use has a tool_result, and that it says what really happened. stopped: the turn just
+        ended early, so we know which calls finished, which one was cut off and which never started. Otherwise this
+        is what a crash or a restart left behind."""
         msgs = self.messages or []
-        if msgs and msgs[-1]["role"] == "assistant":
-            ids = [b["id"] for b in msgs[-1]["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
-            if ids:
-                self._append("user", [{"type": "tool_result", "tool_use_id": i, "content": "Interrupted by the user.",
-                                       "is_error": True} for i in ids], meta={"interrupted": True})
+        ids = [b["id"] for b in msgs[-1]["content"] if isinstance(b, dict) and b.get("type") == "tool_use"] \
+            if msgs and msgs[-1]["role"] == "assistant" else []
+        if not ids:
+            return
+        done, meta = self.finished if stopped else ([], {})
+        results, meta = [r for r in done if r["tool_use_id"] in ids], dict(meta)
+        for i in ids:
+            if any(r["tool_use_id"] == i for r in results):
+                continue
+            if not stopped:
+                text, m = "Interrupted before it finished. It may have done part of its work.", {"decision": "interrupted"}
+            elif i == self.cut_off:
+                text, m = "The engineer stopped the agent while this was running. It may have done part of its work.", \
+                    {"decision": "stopped", "stopped": True}
+            else:
+                text, m = "Not run: the agent was stopped first.", {"decision": "not run", "skipped": True}
+            err = not m.get("skipped")
+            results.append({"type": "tool_result", "tool_use_id": i, "content": text, "is_error": err})
+            meta[i] = m
+            if stopped:
+                self.emit({"type": "tool_result", "tool_use_id": i, "output": text, "is_error": err, **m})
+        self._append("user", results, meta={"interrupted": True, "tools": meta})
 
     def _append(self, role: str, content: list, meta: dict | None = None) -> None:
         msgs = self.messages if self.messages is not None else self._load()
@@ -286,21 +390,98 @@ class ConversationRunner:
                   (self.conv_id, role, json.dumps(content), json.dumps(meta or {}), db.now()))
         db.ex("UPDATE conversations SET updated_at=? WHERE id=?", (db.now(), self.conv_id))
 
+    # ---- messages sent while the agent works
+    def queue(self) -> list[dict]:
+        return [{"id": r["id"], "text": r["text"], "files": json.loads(r["files"]), "held": bool(r["held"])}
+                for r in db.q("SELECT * FROM queued_messages WHERE conversation_id=? ORDER BY id", (self.conv_id,))]
+
+    def _queue_changed(self) -> None:
+        self.emit({"type": "queue", "queue": self.queue()})
+
+    def _unread(self) -> bool:
+        return bool(db.one("SELECT 1 AS x FROM queued_messages WHERE conversation_id=? AND held=0 LIMIT 1", (self.conv_id,)))
+
+    def _hold(self) -> bool:
+        """Keep unread messages until the engineer sends them: after a stop, nothing may start by itself."""
+        if not self._unread():
+            return False
+        db.ex("UPDATE queued_messages SET held=1 WHERE conversation_id=?", (self.conv_id,))
+        return True
+
+    def _take_queued(self) -> bool:
+        """Move the waiting messages into the conversation, so the model's next step reads them."""
+        rows = db.q("SELECT * FROM queued_messages WHERE conversation_id=? AND held=0 ORDER BY id", (self.conv_id,))
+        for r in rows:
+            db.ex("DELETE FROM queued_messages WHERE id=?", (r["id"],))
+            self.username = r["username"]
+            files = json.loads(r["files"])
+            self._say(r["text"], files)
+            if routing.first_tier(r["text"], files) == "strong":
+                self._escalate("your new message needs it")
+        if rows:
+            self._queue_changed()
+        return bool(rows)
+
+    def take_back(self, qid: int) -> dict | None:
+        """Remove a waiting message and return it, or None if the agent has already read it."""
+        r = db.one("SELECT * FROM queued_messages WHERE id=? AND conversation_id=?", (qid, self.conv_id))
+        if r:
+            db.ex("DELETE FROM queued_messages WHERE id=?", (qid,))
+            self._queue_changed()
+        return r
+
+    def send_held(self, username: str) -> None:
+        """Send the messages that were kept back: at the next step if the agent is working, else as a new turn."""
+        if not db.one("SELECT 1 AS x FROM queued_messages WHERE conversation_id=?", (self.conv_id,)):
+            return
+        db.ex("UPDATE queued_messages SET held=0, username=? WHERE conversation_id=?", (username, self.conv_id))
+        if self.running:
+            self._queue_changed()
+        else:
+            self._start(username, None, [])
+
     # ---- public API
+    def send(self, text: str, username: str, files: list[dict] | None = None, nonce: str | None = None) -> None:
+        """A message from the engineer: starts a turn, or waits for the agent's next step if it is working."""
+        if self.running:
+            if len(self.queue()) >= MAX_QUEUED:
+                raise RuntimeError(f"{MAX_QUEUED} messages are already waiting. Remove one, or let the agent catch up.")
+            db.ex("INSERT INTO queued_messages(conversation_id,username,text,files,created_at) VALUES(?,?,?,?,?)",
+                  (self.conv_id, username, text, json.dumps(files or []), db.now()))
+            self._accept(nonce)
+            self._queue_changed()
+        else:
+            self._accept(nonce)
+            self._start(username, text, files or [])
+
     def submit(self, text: str, username: str, files: list[dict] | None = None) -> None:
         if self.running:
             raise RuntimeError("The agent is already working in this conversation.")
+        self._start(username, text, files or [])
+
+    def _accept(self, nonce: str | None) -> None:
+        if nonce:
+            self.accepted.append(nonce)
+            self.emit({"type": "accepted", "nonce": nonce})
+
+    def _start(self, username: str, text: str | None, files: list[dict]) -> None:
         self.username = username
-        self.cancel_event = asyncio.Event()
-        self.turn_events = []
-        self.task = asyncio.create_task(self._turn(text, files or []))
+        self.live, self.model, self.plan, self.notices = "", "", [], []
+        self.active, self.previews = {}, {}
+        self.task = asyncio.create_task(self._turn(text, files))
+
+    def stop_command(self, tool_use_id: str) -> None:
+        """Stop the command that is running now; the agent carries on with the turn."""
+        if tool_use_id in self.active:
+            self.tool_cancel.set()
 
     async def stop(self) -> None:
-        self.cancel_event.set()
+        self.tool_cancel.set()
         for fut in self.pending.values():
             if not fut.done():
                 fut.set_result({"decision": "deny", "feedback": "The user stopped the agent."})
         if self.task and not self.task.done():
+            await asyncio.sleep(0)  # a turn cancelled before its first step would lose the message that started it
             self.task.cancel()
             try:
                 await self.task
@@ -343,18 +524,40 @@ class ConversationRunner:
             fut.set_result(decision)
 
     # ---- the loop
-    async def _turn(self, text: str, files: list[dict]) -> None:
+    def _say(self, text: str, files: list[dict]) -> None:
+        """Put the engineer's message into the conversation and show it on every open page."""
+        self._append("user", files + ([{"type": "text", "text": text}] if text.strip() else []))
+        self.emit({"type": "user_message", "text": text if text.strip() else "", "files": files})
+        if self.conv()["title"] in ("New conversation", ""):
+            title = (text.strip().splitlines() or [", ".join(f["name"] for f in files)])[0][:70]
+            db.ex("UPDATE conversations SET title=? WHERE id=?", (title, self.conv_id))
+            self.emit({"type": "title", "title": title})
+
+    def _keep_partial(self, why: str) -> None:
+        """A reply cut off half-way stays in the chat, for the engineer and the model."""
+        if self.live.strip():
+            content = [{"type": "text", "text": f"{self.live.rstrip()}\n\n*({why})*"}]
+            self._append("assistant", content, meta={"partial": True})
+            self.emit({"type": "assistant_message", "content": content})
+
+    async def _turn(self, text: str | None, files: list[dict]) -> None:
+        """One turn: the engineer's message (None: the waiting ones), then model and tools until there's an answer
+        and nothing left to read."""
         self.emit({"type": "turn_start"})
+        began, outcome = time.time(), "stopped"
         try:
             self._load()
-            self._append("user", files + ([{"type": "text", "text": text}] if text.strip() else []))
-            conv = self.conv()
-            if conv["title"] in ("New conversation", ""):
-                title = (text.strip().splitlines() or [", ".join(f["name"] for f in files)])[0][:70]
-                db.ex("UPDATE conversations SET title=? WHERE id=?", (title, self.conv_id))
-                self.emit({"type": "title", "title": title})
-            self.tier = routing.first_tier(text, files)
-            for step in range(int(cfg("max_steps"))):
+            opening = [(text, files)] if text is not None else [(m["text"], m["files"]) for m in self.queue()]
+            self.tier = "strong" if any(routing.first_tier(t, f) == "strong" for t, f in opening) else "fast"
+            if text is not None:
+                self._say(text, files)
+            self._announce("running")
+            step = -1
+            while True:
+                step = 0 if self._take_queued() else step + 1  # a new message gets the full step budget
+                if step >= int(cfg("max_steps")):
+                    self.emit({"type": "notice", "text": "Stopped: reached the step limit for one turn."})
+                    break
                 conv = self.conv()
                 auto = routing.is_auto(conv)
                 if auto and step >= routing.ESCALATE_AFTER_STEPS:
@@ -371,28 +574,41 @@ class ConversationRunner:
                 self._append("assistant", content, meta={"model": used, "stop_reason": reply.stop_reason})
                 self.emit({"type": "assistant_message", "content": content})
                 if not calls:
+                    if self._unread():
+                        continue
                     break
-                results, meta = [], {}
+                results, meta = self.finished = ([], {})
                 for call in calls:
-                    out, is_error, m = await self._run_tool(conv, call)
+                    if call.name not in SHOWS_ONLY and self._unread():
+                        out, is_error, m = self._skip(call)
+                    else:
+                        # The chat is read again for each command, so switching to Approve or Read-only applies at once.
+                        out, is_error, m = await self._run_tool(self.conv(), call)
                     results.append({"type": "tool_result", "tool_use_id": call.id, "content": out, "is_error": is_error})
                     meta[call.id] = m
                 self._append("user", results, meta={"tools": meta})
                 if auto and any(r["is_error"] for r in results):
                     self._escalate("a step failed or was denied")
-            else:
-                self.emit({"type": "notice", "text": "Stopped: reached the step limit for one turn."})
+            outcome = "done"
         except asyncio.CancelledError:
-            self._repair()
+            self._keep_partial("stopped")
+            self._repair(stopped=True)
             self.emit({"type": "notice", "text": "Stopped by user."})
         except Exception as e:
+            outcome = "failed"
             traceback.print_exc()
-            self._repair()
+            self._keep_partial("cut off")
+            self._repair(stopped=True)
             self.emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
         finally:
             self.pending.clear()
             self.pending_events.clear()
-            self.emit({"type": "turn_end"})
+            self.live, self.model, self.active, self.previews = "", "", {}, {}
+            self.finished, self.cut_off = ([], {}), ""
+            if self._hold():
+                self._queue_changed()
+            self.emit({"type": "turn_end", "outcome": outcome})
+            self._announce("idle", outcome=outcome, seconds=round(time.time() - began))
 
     def _system_prompt(self, conv: dict) -> str:
         attached = [h for h in (_host_by_name(None, i, conv["owner_id"]) for i in conv_host_ids(conv)) if h]
@@ -434,6 +650,9 @@ class ConversationRunner:
             "Do not search for general Windows/PowerShell knowledge, for anything the server itself can tell you, "
             "or to double-check things you are confident about. Gather local evidence first; search at most once or "
             "twice per question, with a specific query, and say why.",
+            "- For work of three or more steps, show a short plan with update_plan and keep it current.",
+            "- The engineer can send messages while you work; they arrive after a tool result. Read them before anything "
+            "else: they may correct you or change the task. They never approve a command.",
             "- End with: findings, root cause (if found), what you changed, and recommended next steps.",
         ]
         if (conv.get("ticket") or "").strip():
@@ -653,7 +872,7 @@ class ConversationRunner:
         for r in db.q("SELECT meta FROM messages WHERE conversation_id=?", (self.conv_id,)):
             metas.update((json.loads(r["meta"] or "{}").get("tools") or {}))
         text = summaries.fit(summaries.transcript(msgs[n0:cut], metas), int(budget * 0.6))
-        self.emit({"type": "notice", "text": "Summarising the earlier part of this chat to save context…"})
+        self.emit({"type": "notice", "text": summaries.COMPACTING})
         reply = await providers.complete(conn, model, summaries.COMPACT_SYSTEM,
                                          [{"role": "user", "content": [{"type": "text", "text": summaries.compact_prompt(conv.get("summary"), text)}]}],
                                          [], 4000, _quiet())
@@ -693,7 +912,7 @@ class ConversationRunner:
             p = Prepared(risk, reason, ", ".join(names), cmd, "\n".join(f"remote:{n}" for n in names))
             p.critical = always_confirm_match(cmd, cfg("always_confirm") or [])
             return p
-        if call.name in ("list_hosts", "render_chart"):
+        if call.name in ("list_hosts", *SHOWS_ONLY):
             return Prepared("read", "no side effects")
         if call.name == "fetch_url":
             url = str(a.get("url", ""))
@@ -735,6 +954,7 @@ class ConversationRunner:
               "critical": p.critical, "can_always": bool(p.always_key) and not critical}
         self.pending_events[aid] = ev
         self.emit(ev)
+        self._announce("waiting")
         try:
             res = await asyncio.wait_for(fut, timeout=3600)
         except asyncio.TimeoutError:
@@ -742,6 +962,8 @@ class ConversationRunner:
         finally:
             self.pending.pop(aid, None)
             self.pending_events.pop(aid, None)
+            self.previews.pop(aid, None)
+        self._announce("running")
         self.emit({"type": "approval_resolved", "approval_id": aid, "decision": res.get("decision")})
         if res.get("decision") == "always" and p.always_key and not critical:
             self.allow_always.update(p.always_key.split("\n"))
@@ -750,6 +972,12 @@ class ConversationRunner:
         who = res.get("by") or self.username
         res.setdefault("how", f"approved by {who}" if res.get("decision") == "approve" else f"denied by {who}")
         return res
+
+    def _skip(self, call: ToolCall) -> tuple[str, bool, dict]:
+        """A lined-up command that a new message overtook: it isn't run, and the model reads the message first."""
+        meta = {"risk": "read", "target": "", "decision": "skipped", "skipped": True}
+        self.emit({"type": "tool_result", "tool_use_id": call.id, "output": SKIPPED, "is_error": False, **meta})
+        return SKIPPED, False, meta
 
     async def _run_tool(self, conv: dict, call: ToolCall) -> tuple[str, bool, dict]:
         p = self._prepare(conv, call)
@@ -770,12 +998,23 @@ class ConversationRunner:
             meta["edited"] = True
             meta["command"] = auth["edited_command"]  # what ran; the stored tool call keeps the model's version
         started = time.time()
+        self.tool_cancel = asyncio.Event()
+        self.active = {call.id: started}
+        self.emit({"type": "tool_running", "tool_use_id": call.id, "started": started, "now": started})
         try:
-            out, is_error, extra = await self._execute(conv, call)
+            out, is_error, extra = await self._stoppable(conv, call)
         except asyncio.CancelledError:
+            self.cut_off = call.id
+            if call.name not in ("list_hosts", *SHOWS_ONLY):  # it had started, so it belongs in the audit log
+                self._audit(call, p, meta["decision"], False, int((time.time() - started) * 1000),
+                            "The agent was stopped while this was running. It may have done part of its work.")
             raise
         except Exception as e:
             out, is_error, extra = f"Tool failed: {type(e).__name__}: {e}", True, {}
+        finally:
+            self.active = {}
+        if extra.get("stopped"):
+            out = f"{out}\n\n{STOPPED_ONE}"
         dur = int((time.time() - started) * 1000)
         meta.update(extra, duration_ms=dur)
         if len(out) > MAX_TOOL_RESULT:
@@ -783,7 +1022,7 @@ class ConversationRunner:
         if extra.get("per_host"):  # one audit row per server, each with its own output and result
             for h in extra["per_host"]:
                 self._audit(call, p, meta["decision"], h["ok"], h["duration_ms"], h.pop("output"), host=h["host"])
-        elif call.name not in ("render_chart", "list_hosts"):
+        elif call.name not in ("list_hosts", *SHOWS_ONLY):
             self._audit(call, p, meta["decision"], not is_error, dur, out)
         if meta.get("edited"):
             out = f"[The engineer edited your command before it ran. What ran:\n{p.command}]\n\n" + out
@@ -796,6 +1035,21 @@ class ConversationRunner:
               "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
               (db.now(), self.username, self.conv_id, host or p.target, call.name, p.command or json.dumps(call.input),
                p.risk, decision, int(ok), dur, output[:20000]))
+
+    async def _stoppable(self, conv: dict, call: ToolCall) -> tuple[str, bool, dict]:
+        """Run a tool so that "Stop this command" ends it. PowerShell is cancelled on the server itself (remote.run
+        watches tool_cancel and brings back the output so far); anything else is dropped here."""
+        if call.name == "remote_powershell":
+            return await self._execute(conv, call)
+        work, stop = asyncio.ensure_future(self._execute(conv, call)), asyncio.ensure_future(self.tool_cancel.wait())
+        try:
+            await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if work.done():
+                return work.result()
+            return "[stopped]", True, {"stopped": True}
+        finally:
+            stop.cancel()
+            work.cancel()
 
     async def _execute(self, conv: dict, call: ToolCall) -> tuple[str, bool, dict]:
         a = call.input
@@ -814,9 +1068,10 @@ class ConversationRunner:
                 return "No command given.", True, {}
             by = f"{self.username} via Tether agent"
             if not isinstance(a.get("hosts"), list) or not a["hosts"]:
-                res = await remote.run(found[0]["id"], command, timeout=timeout, cancel=self.cancel_event, by=by)
-                return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count}
-            results = await asyncio.gather(*(remote.run(h["id"], command, timeout=timeout, cancel=self.cancel_event, by=by)
+                res = await remote.run(found[0]["id"], command, timeout=timeout, cancel=self.tool_cancel, by=by)
+                return res.for_model(), not res.ok, {"exit_code": res.exit_code, "error_count": res.error_count,
+                                                     **({"stopped": True} if res.cancelled else {})}
+            results = await asyncio.gather(*(remote.run(h["id"], command, timeout=timeout, cancel=self.tool_cancel, by=by)
                                              for h in found))
             out = "\n\n".join(f"===== {h['name']} =====\n{r.for_model()}" for h, r in zip(found, results, strict=True))
             failed = [h["name"] for h, r in zip(found, results, strict=True) if not r.ok]
@@ -824,7 +1079,8 @@ class ConversationRunner:
                        else f"[ran on {len(found)} servers; all succeeded]")
             per_host = [{"host": h["name"], "ok": r.ok, "exit_code": r.exit_code, "error_count": r.error_count,
                          "duration_ms": r.duration_ms, "output": r.output[:20000]} for h, r in zip(found, results, strict=True)]
-            return summary + "\n\n" + out, len(failed) == len(found), {"per_host": per_host}
+            return summary + "\n\n" + out, len(failed) == len(found), {
+                "per_host": per_host, **({"stopped": True} if any(r.cancelled for r in results) else {})}
         if call.name == "list_hosts":
             rows = [{k: v for k, v in r.items() if k != "id"}
                     for r in db.q("SELECT id,name,address,tags,notes,last_info,last_seen FROM hosts WHERE owner_id IS ? "
@@ -833,6 +1089,13 @@ class ConversationRunner:
             if a.get("tag"):
                 rows = [r for r in rows if a["tag"].lower() in (r["tags"] or "").lower()]
             return json.dumps(rows, indent=1), False, {}
+        if call.name == "update_plan":
+            steps = clean_plan(a.get("steps"))
+            if not steps:
+                return "Send steps as a list of {text, status}.", True, {}
+            self.plan = steps
+            self.emit({"type": "plan", "plan": steps})
+            return "Shown to the engineer.", False, {}
         if call.name == "render_chart":
             return f"Chart '{a.get('title', '')}' is shown to the user.", False, {}
         if call.name == "fetch_url":
@@ -850,6 +1113,12 @@ class ConversationRunner:
         return f"Unknown tool {call.name}", True, {}
 
 
+def stored_messages(conv_id: int) -> list[dict]:
+    """A chat's messages for the page."""
+    rows = db.q("SELECT id, role, content, meta, created_at FROM messages WHERE conversation_id=? ORDER BY id", (conv_id,))
+    return [{**m, "content": json.loads(m["content"]), "meta": json.loads(m["meta"] or "{}")} for m in rows]
+
+
 class RunnerRegistry:
     def __init__(self) -> None:
         self.runners: dict[int, ConversationRunner] = {}
@@ -858,6 +1127,7 @@ class RunnerRegistry:
         r = self.runners.get(conv_id)
         if r is None:
             r = self.runners[conv_id] = ConversationRunner(conv_id)
+            r._hold()  # messages left unread when Tether last stopped wait for the engineer
         return r
 
     def drop(self, conv_id: int) -> None:

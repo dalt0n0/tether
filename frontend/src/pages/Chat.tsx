@@ -1,20 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, Conversation, fmtTime, Host, Mode, wsUrl } from "../api";
+import { api, Conversation, fmtTime, Host, Mode } from "../api";
 import ModelSelect, { lastModel } from "../components/ModelSelect";
-import ToolCard, { Approval, ApprovalCard, nodeFor, PreviewState, ToolItem } from "../components/ToolCard";
+import ToolCard, { Approval, ApprovalCard, nodeFor, ToolItem } from "../components/ToolCard";
 import HostPicker from "../components/HostPicker";
 import Icon from "../components/Icon";
 import { ACCEPT, FileRef, forgetUpload, Pending, PendingFiles, SentFiles, uploadFile } from "../components/Attachments";
+import { PlanPanel, QueueList } from "../components/Dock";
+import { type ChatActivity, useActivity } from "../activity";
 import { useMe } from "../me";
-
-type Item =
-  | { kind: "user"; text: string; files?: FileRef[] }
-  | { kind: "assistant"; text: string; live?: boolean }
-  | { kind: "notice"; text: string; error?: boolean }
-  | ToolItem;
+import { type Item, type Outgoing, outgoing, putInOutbox, useChat } from "../useChat";
 
 const MODE_INFO: Record<Mode, { label: string; hint: string }> = {
   approve: { label: "Approve", hint: "Changes wait for your approval; read-only commands run at once" },
@@ -22,40 +19,39 @@ const MODE_INFO: Record<Mode, { label: string; hint: string }> = {
   readonly: { label: "Read-only", hint: "Anything that may change state is refused" },
 };
 
-const COMPACTED = "Everything above is summarised for the model, which works from that summary and the messages below. It all stays here for you.";
+// Unsent text and files stay with the chat they were written in, so a message can't be sent to the wrong one.
+const drafts = new Map<number, { text: string; files: Pending[] }>();
 
-function itemsFromMessages(messages: any[], summaryAt = 0): Item[] {
-  const items: Item[] = [];
-  // A Map, not an object: tool ids come from the model, and an id such as __proto__ must stay a plain key.
-  const byId = new Map<string, ToolItem>();
-  for (const [i, m] of messages.entries()) {
-    if (summaryAt > 0 && i === summaryAt) items.push({ kind: "notice", text: COMPACTED });
-    if (m.role === "user") {
-      // One step per typed message: its files, then its text (tool results in the same message come after).
-      const files = (m.content as any[]).filter((b) => b.type === "attachment") as FileRef[];
-      const text = (m.content as any[]).filter((b) => b.type === "text").map((b) => b.text).join("\n");
-      if (files.length || text) items.push({ kind: "user", text, files });
-    }
-    for (const b of m.content as any[]) {
-      if (m.role === "user" && (b.type === "text" || b.type === "attachment")) continue;
-      else if (b.type === "text" && b.text) items.push({ kind: "assistant", text: b.text });
-      else if (b.type === "tool_use" || b.type === "server_tool_use") {
-        const t: ToolItem = { kind: "tool", id: b.id, name: b.name, input: b.input, status: "done" };
-        byId.set(String(b.id), t);
-        items.push(t);
-      } else if (b.type === "tool_result" && byId.has(String(b.tool_use_id))) {
-        const t = byId.get(String(b.tool_use_id))!;
-        t.result = typeof b.content === "string" ? b.content : JSON.stringify(b.content);
-        t.is_error = b.is_error;
-        t.meta = m.meta?.tools?.[b.tool_use_id];
-      } else if (b.type === "web_search_tool_result" && byId.has(String(b.tool_use_id))) {
-        const r = Array.isArray(b.content) ? b.content.map((x: any) => `${x.title}\n${x.url}`).join("\n\n") : JSON.stringify(b.content);
-        byId.get(String(b.tool_use_id))!.result = r;
-      }
-    }
-  }
-  if (summaryAt > 0 && summaryAt >= messages.length) items.push({ kind: "notice", text: COMPACTED });
-  return items;
+/** Finished read-only steps, more than three in a row: shown as one line that opens. Changes, failures and charts
+ *  always stay in view, and so does whatever is still going on. */
+type Row = { at: number; item: Item } | { at: number; group: { at: number; item: ToolItem }[] };
+function rows(items: Item[], running: boolean): Row[] {
+  const out: Row[] = [];
+  let quiet: { at: number; item: ToolItem }[] = [];
+  const flush = (last: boolean) => {
+    if (quiet.length > 3 && !(last && running)) out.push({ at: quiet[0].at, group: quiet });
+    else out.push(...quiet);
+    quiet = [];
+  };
+  items.forEach((item, at) => {
+    if (item.kind === "tool" && item.name === "update_plan" && !item.is_error) return; // shown above the message box
+    if (item.kind === "tool" && item.name !== "render_chart" && item.result !== undefined && !item.is_error
+      && (item.meta?.risk === "read" || item.name === "web_search")) return void quiet.push({ at, item });
+    flush(false);
+    out.push({ at, item });
+  });
+  flush(true);
+  return out;
+}
+
+/** What a chat is doing, in the list. */
+function ChatMark({ c, live, ready }: { c: Conversation; live?: ChatActivity; ready: boolean }) {
+  const state = live?.state ?? (ready ? undefined : c.waiting ? "waiting" : c.running ? "running" : undefined);
+  if (state === "waiting") return <span className="chat-mark wait" title="Waiting for your approval" aria-label="Waiting for your approval" role="img" />;
+  if (state === "running") return <span className="live-dot" title="Working" aria-label="Working" role="img" />;
+  if (state === "idle") return <span className={"chat-mark " + (live?.outcome === "failed" ? "bad" : "new")} role="img"
+    title={live?.outcome === "failed" ? "Stopped with an error" : "Finished"} aria-label={live?.outcome === "failed" ? "Stopped with an error" : "Finished"} />;
+  return null;
 }
 
 export default function Chat() {
@@ -67,22 +63,17 @@ export default function Chat() {
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [conv, setConv] = useState<Conversation | null>(null);
   const [hosts, setHosts] = useState<Host[]>([]);
-  const [items, setItems] = useState<Item[]>([]);
-  const [approvals, setApprovals] = useState<Record<string, Approval>>({});
-  const [running, setRunning] = useState(false);
   const [input, setInput] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const [tokens, setTokens] = useState({ in: 0, out: 0 });
-  const [previews, setPreviews] = useState<Record<string, PreviewState>>({});
-  const [liveModel, setLiveModel] = useState(""); // Auto: the model working right now
+  const [opened, setOpened] = useState<Record<string, boolean>>({}); // step groups the person opened
+  const [away, setAway] = useState(false); // scrolled up from the newest step
   const [ticketOpen, setTicketOpen] = useState(false);
   const [ticket, setTicket] = useState("");
   const [note, setNote] = useState<{ loading?: boolean; text?: string; error?: string; model?: string } | null>(null);
   const [filter, setFilter] = useState("");
-  const wsRef = useRef<WebSocket | null>(null);
-  const pendingSend = useRef<{ text: string; files: FileRef[] } | null>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -93,146 +84,60 @@ export default function Chat() {
     api<Host[]>("/api/hosts").then(setHosts);
   }, [loadConvs]);
 
-  // Load conversation + open its socket
+  const chat = useChat(cid, (ev) => {
+    if (ev.type === "title") { setConv((c) => (c ? { ...c, title: ev.title } : c)); loadConvs(); }
+    else if (ev.type === "turn_end") loadConvs();
+    else if (ev.type === "compacted") setConv((c) => (c ? { ...c, summary_count: ev.upto } : c));
+    else if (ev.type === "conversation_updated") {
+      setConv((c) => (c ? { ...c, ...ev, ...(ev.host_names ? { host_name: ev.host_names[0] ?? null } : {}) } : c));
+      if (typeof ev.ticket === "string") setTicket(ev.ticket);
+    } else if (ev.type === "queue_returned") {
+      // Taken back to change, or refused: into the message box, ahead of anything already typed there.
+      setInput((t) => [ev.text, t].filter((x: string) => x.trim()).join("\n\n"));
+      setFiles((fs) => [...(ev.files || []).map((f: FileRef) => ({ key: f.id, name: f.name, size: f.size, ref: f })), ...fs]);
+      box.current?.focus();
+    }
+  });
+  const { items, approvals, previews, running, queue, plan, active, liveModel, sending, tokens, send, note: notice } = chat;
+  const activity = useActivity();
+
   useEffect(() => {
-    setItems([]);
-    setApprovals({});
-    setRunning(false);
-    setTokens({ in: 0, out: 0 });
-    setPreviews({});
     setNote(null);
+    setOpened({});
+    setAway(false);
+    stick.current = true;
     loadConvs();
     if (!cid) {
       setConv(null);
       return;
     }
-    let closed = false;
-    let ws: WebSocket;
+    let gone = false;
     const initial = sessionStorage.getItem(`hz-initial-${cid}`); // set by the Ctrl+K command bar
     if (initial) {
       sessionStorage.removeItem(`hz-initial-${cid}`);
-      pendingSend.current = { text: initial, files: [] };
+      chat.say(cid, outgoing(initial));
     }
-    api(`/api/conversations/${cid}`).then((c) => {
+    api(`/api/conversations/${cid}?messages=false`).then((c) => {
+      if (gone) return;
       setConv(c);
       setTicket(c.ticket || "");
       setTicketOpen(!!c.ticket);
-      setItems(itemsFromMessages(c.messages, c.summary_count || 0));
-      const connect = () => {
-        ws = new WebSocket(wsUrl(`/ws/conversations/${cid}`));
-        wsRef.current = ws;
-        ws.onmessage = (e) => handle(JSON.parse(e.data));
-        ws.onopen = () => {
-          const p = pendingSend.current;
-          if (p) {
-            pendingSend.current = null;
-            setItems((its) => [...its, { kind: "user", text: p.text, files: p.files }]);
-            ws.send(JSON.stringify({ type: "user_message", text: p.text, attachments: p.files.map((f) => f.id) }));
-          }
-        };
-        ws.onclose = () => {
-          if (!closed) setTimeout(connect, 1500);
-        };
-      };
-      connect();
-    }).catch(() => nav("/chat"));
-    return () => {
-      closed = true;
-      ws?.close();
-    };
+    }).catch(() => { if (!gone) nav("/chat"); });
+    return () => { gone = true; };
   }, [cid]);
 
-  const handle = (ev: any) => {
-    switch (ev.type) {
-      case "snapshot":
-        setRunning(ev.running);
-        setApprovals(Object.fromEntries((ev.pending_approvals || []).map((a: Approval) => [a.tool_use_id, a])));
-        break;
-      case "turn_start":
-        setRunning(true);
-        break;
-      case "turn_end":
-        setRunning(false);
-        setApprovals({});
-        setPreviews({});
-        setLiveModel("");
-        // A stopped turn sends no result for the step it was on; show it as the server stores it.
-        setItems((its) => its.map((t) => (t.kind === "tool" && (t.status === "running" || t.status === "awaiting")
-          ? { ...t, status: "done", is_error: true, result: t.result ?? "Interrupted by the user." } : t)));
-        loadConvs();
-        break;
-      case "title":
-        setConv((c) => (c ? { ...c, title: ev.title } : c));
-        break;
-      case "text_delta":
-        setItems((its) => {
-          const last = its[its.length - 1];
-          if (last?.kind === "assistant" && last.live) return [...its.slice(0, -1), { ...last, text: last.text + ev.text }];
-          return [...its, { kind: "assistant", text: ev.text, live: true }];
-        });
-        break;
-      case "discard_live": // Auto set a reply aside to hand the step to the other model
-        setItems((its) => {
-          let base = its;
-          while (base.length && base[base.length - 1].kind === "assistant" && (base[base.length - 1] as any).live) base = base.slice(0, -1);
-          return base;
-        });
-        break;
-      case "model_start":
-        setLiveModel(ev.tier ? ev.model : "");
-        break;
-      case "compacted":
-        setItems((its) => [...its.filter((x) => !(x.kind === "notice" && (x.text.startsWith("Summarising the earlier part") || x.text === COMPACTED))),
-          { kind: "notice", text: "The earlier part of this chat is now summarised for the model, which works from that summary and the recent messages. It all stays here for you." }]);
-        setConv((c) => (c ? { ...c, summary_count: ev.upto } : c));
-        break;
-      case "preview_start":
-        setPreviews((p) => ({ ...p, [ev.approval_id]: { loading: true } }));
-        break;
-      case "preview_result":
-        setPreviews((p) => ({ ...p, [ev.approval_id]: { results: ev.results, error: ev.error, command: ev.command } }));
-        break;
-      case "assistant_message":
-        setItems((its) => {
-          let base = its;
-          while (base.length && base[base.length - 1].kind === "assistant" && (base[base.length - 1] as any).live) base = base.slice(0, -1);
-          return [...base, ...itemsFromMessages([{ role: "assistant", content: ev.content }])];
-        });
-        break;
-      case "tool_start":
-        setItems((its) => its.map((t) => (t.kind === "tool" && t.id === ev.tool_use_id ? { ...t, status: "running", meta: { ...t.meta, target: ev.target } } : t)));
-        break;
-      case "approval_request":
-        setApprovals((a) => ({ ...a, [ev.tool_use_id]: ev }));
-        setItems((its) => its.map((t) => (t.kind === "tool" && t.id === ev.tool_use_id ? { ...t, status: "awaiting" } : t)));
-        break;
-      case "approval_resolved":
-        setApprovals((a) => Object.fromEntries(Object.entries(a).filter(([, v]) => v.approval_id !== ev.approval_id)));
-        setPreviews((p) => Object.fromEntries(Object.entries(p).filter(([k]) => k !== ev.approval_id)));
-        break;
-      case "tool_result":
-        setItems((its) => its.map((t) => (t.kind === "tool" && t.id === ev.tool_use_id
-          ? { ...t, status: "done", result: ev.output, is_error: ev.is_error, meta: ev } : t)));
-        break;
-      case "usage":
-        setTokens((t) => ({ in: t.in + (ev.input_tokens || 0), out: t.out + (ev.output_tokens || 0) }));
-        break;
-      case "notice":
-        setItems((its) => [...its, { kind: "notice", text: ev.text }]);
-        break;
-      case "error":
-        setItems((its) => [...its, { kind: "notice", text: ev.message, error: true }]);
-        break;
-      case "conversation_updated":
-        setConv((c) => (c ? { ...c, ...ev, ...(ev.host_names ? { host_name: ev.host_names[0] ?? null } : {}) } : c));
-        if (typeof ev.ticket === "string") setTicket(ev.ticket);
-        break;
-    }
-  };
+  const draft = useRef({ text: input, files });
+  draft.current = { text: input, files };
+  useEffect(() => {
+    const kept = drafts.get(cid ?? 0);
+    setInput(kept?.text || "");
+    setFiles(kept?.files || []);
+    return () => { drafts.set(cid ?? 0, draft.current); };
+  }, [cid]);
 
   useEffect(() => {
     if (stick.current) endRef.current?.scrollIntoView({ block: "end" });
-  }, [items, approvals]);
+  }, [items, approvals, sending, queue.length, plan]);
 
   const patch = async (fields: Partial<Conversation>) => {
     if (!conv) return;
@@ -259,14 +164,15 @@ export default function Chat() {
     }
   };
   const exportChat = () => conv && window.open(`/chat/${conv.id}/print`, "_blank");
-  const compact = () => wsRef.current?.send(JSON.stringify({ type: "compact" }));
+  const compact = () => send({ type: "compact" });
 
-  const newChat = async (opts: Partial<Conversation> = {}) => {
+  const newChat = async (opts: Partial<Conversation> = {}, first?: Outgoing) => {
     // Start from this chat's choices if it's ours, else from the model last picked.
     const base = conv && conv.mine !== false
       ? { model: conv.model, mode: conv.mode, host_ids: hostIds, connection_id: conv.connection_id }
       : lastModel();
     const c = await api("/api/conversations", { body: { ...base, ...opts } });
+    if (first) putInOutbox(c.id, first); // sent as soon as the new chat is connected
     await loadConvs();
     nav(`/chat/${c.id}`);
     return c;
@@ -298,7 +204,7 @@ export default function Chat() {
   };
   const uploading = files.some((f) => !f.ref && !f.error);
   const ready = files.filter((f) => f.ref).map((f) => f.ref!);
-  const canSend = (!!input.trim() || ready.length > 0) && !uploading && !running;
+  const canSend = (!!input.trim() || ready.length > 0) && !uploading;
   const submit = () => {
     if (!canSend) return;
     sendText(input, ready);
@@ -312,15 +218,15 @@ export default function Chat() {
     const arg = rest.join(" ");
     if (cmd === "/connect" || cmd === "/host") {
       const h = hosts.find((x) => x.name.toLowerCase() === arg.toLowerCase() || x.address.toLowerCase() === arg.toLowerCase());
-      if (!h) return setItems((its) => [...its, { kind: "notice", text: `No server named "${arg}". Servers appear under Sessions after they connect.`, error: true }]);
+      if (!h) return notice(`No server named "${arg}". Servers appear under Sessions after they connect.`, true);
       const ids = hostIds.includes(h.id) ? hostIds : [...hostIds, h.id];
       if (conv) await patch({ host_ids: ids });
       else await newChat({ host_ids: ids });
-      return setItems((its) => [...its, { kind: "notice", text: ids.length > 1 ? `Attached ${h.name} (${ids.length} servers in this chat).` : `Attached ${h.name}.` }]);
+      return notice(ids.length > 1 ? `Attached ${h.name} (${ids.length} servers in this chat).` : `Attached ${h.name}.`);
     }
     if (cmd === "/detach") {
       const h = arg ? hosts.find((x) => x.name.toLowerCase() === arg.toLowerCase()) : null;
-      if (arg && !h) return setItems((its) => [...its, { kind: "notice", text: `No server named "${arg}" in this chat.`, error: true }]);
+      if (arg && !h) return notice(`No server named "${arg}" in this chat.`, true);
       return setHosts_(h ? hostIds.filter((x) => x !== h.id) : []);
     }
     if (cmd === "/compact") return compact();
@@ -332,24 +238,23 @@ export default function Chat() {
     if (cmd === "/new" || cmd === "/clear") return newChat();
     if (cmd === "/console" && conv?.host_id) return nav(`/console/${conv.host_id}`);
     if (cmd === "/help") {
-      return setItems((its) => [...its, { kind: "notice", text: "Commands: /connect <server> (adds it to this chat), /detach [server], /mode approve|auto|readonly, /model <id>, /ticket, /note (write the ticket note), /compact (summarise older messages), /export, /new, /console, /stop. Anything else goes to the agent." }]);
+      return notice("Commands: /connect <server> (adds it to this chat), /detach [server], /mode approve|auto|readonly, /model <id>, /ticket, /note (write the ticket note), /compact (summarise older messages), /export, /new, /console, /stop. Anything else goes to the agent.");
     }
-    if (cmd === "/stop") return wsRef.current?.send(JSON.stringify({ type: "stop" }));
+    if (cmd === "/stop") return send({ type: "stop" });
 
-    if (!conv) {
-      pendingSend.current = { text, files: attached }; // sent once the new conversation's socket opens
-      await newChat();
-      return;
-    }
-    setItems((its) => [...its, { kind: "user", text, files: attached }]);
     stick.current = true;
-    const send = () => wsRef.current?.send(JSON.stringify({ type: "user_message", text, attachments: attached.map((f) => f.id) }));
-    if (wsRef.current?.readyState === WebSocket.OPEN) send();
-    else wsRef.current?.addEventListener("open", send, { once: true });
+    if (cid) return chat.say(cid, outgoing(text, attached));
+    try {
+      await newChat({}, outgoing(text, attached));
+    } catch (e: any) { // no chat was made: give the message back
+      setInput(text);
+      setFiles(attached.map((f) => ({ key: f.id, name: f.name, size: f.size, ref: f })));
+      notice(`Couldn't start the chat: ${e.message}`, true);
+    }
   };
 
   const decide = (a: Approval, d: any) => {
-    wsRef.current?.send(JSON.stringify({ type: "approval", approval_id: a.approval_id, ...d }));
+    send({ type: "approval", approval_id: a.approval_id, ...d });
   };
 
   const { me } = useMe();
@@ -371,6 +276,43 @@ export default function Chat() {
   const firstWait = items.findIndex((x) => x.kind === "tool" && (approvals[x.id] || x.status === "awaiting"));
   const activeIdx = firstWait >= 0 ? firstWait : items.length;
 
+  const step = (it: Item, i: number, lit: string) => {
+    if (it.kind === "user")
+      return (
+        <div key={i} className={"step user-step" + lit}>
+          <span className="node user" />
+          <div className="who">{conv?.owner && !mine ? conv.owner : me?.display_name || me?.username || "You"}</div>
+          <SentFiles files={it.files || []} />
+          {it.text && <div className="msg user">{it.text}</div>}
+        </div>
+      );
+    if (it.kind === "assistant")
+      return (
+        <div key={i} className={"step" + (it.live ? " lit" : lit)}>
+          <span className="node text" />
+          <div className="msg assistant md">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{it.text}</ReactMarkdown>
+          </div>
+        </div>
+      );
+    if (it.kind === "notice")
+      return (
+        <div key={i} className={"step" + lit}>
+          <span className={"node " + (it.error ? "fault" : "note")} />
+          <div className={"notice" + (it.error ? " error" : "")}>{it.text}</div>
+        </div>
+      );
+    const n = nodeFor(it), a = approvals[it.id];
+    return (
+      <div key={it.id + i} className={"step " + (n.step || lit)}>
+        <span className={"node " + n.node} />
+        {n.step === "open" && <span className="blade" />}
+        <ToolCard t={it} since={active[it.id]} onStop={canRun && active[it.id] ? () => send({ type: "stop_command", tool_use_id: it.id }) : undefined} />
+        {a && !canRun && <div className="notice warn" style={{ marginTop: 6 }}>Waiting for {conv?.owner || "the chat's owner"} to approve this.</div>}
+      </div>
+    );
+  };
+
   return (
     <div className={"chat-layout" + (listOpen ? " list-open" : "")}>
       <div className="conv-list">
@@ -381,7 +323,7 @@ export default function Chat() {
             <div key={c.id} className="conv-row">
               <Link to={`/chat/${c.id}`} className={"conv" + (c.id === cid ? " active" : "")} onClick={() => setListOpen(false)}>
                 <div className="conv-title">
-                  {c.running && <span className="live-dot" />}
+                  <ChatMark c={c} live={activity.chats[c.id]} ready={activity.ready} />
                   {c.title}
                 </div>
                 <div className="muted small">
@@ -479,6 +421,7 @@ export default function Chat() {
         <div className="messages" ref={scrollRef} onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          setAway(!stick.current);
         }}>
           {!items.length && (
             <div className="empty">
@@ -492,46 +435,34 @@ export default function Chat() {
             </div>
           )}
           {items.length > 0 && <div className="run">
-          {items.map((it, i) => {
+          {rows(items, running).map((r) => {
+            const i = r.at;
             const lit = (running || pending.length > 0) && i < activeIdx ? " lit" : "";
-            if (it.kind === "user")
+            if ("group" in r) {
+              const key = r.group[0].item.id, open = !!opened[key];
               return (
-                <div key={i} className={"step user-step" + lit}>
-                  <span className="node user" />
-                  <div className="who">{conv?.owner && !mine ? conv.owner : me?.display_name || me?.username || "You"}</div>
-                  <SentFiles files={it.files || []} />
-                  {it.text && <div className="msg user">{it.text}</div>}
-                </div>
-              );
-            if (it.kind === "assistant")
-              return (
-                <div key={i} className={"step" + (it.live ? " lit" : lit)}>
-                  <span className="node text" />
-                  <div className="msg assistant md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{it.text}</ReactMarkdown>
+                <Fragment key={key + i}>
+                  <div className={"step group-step" + lit}>
+                    <span className="node group" />
+                    <button className="group-head" aria-expanded={open} onClick={() => setOpened((o) => ({ ...o, [key]: !open }))}>
+                      <Icon name="chevron" size={13} className="chev" />{r.group.length} read-only steps
+                    </button>
                   </div>
-                </div>
+                  {open && r.group.map((g) => step(g.item, g.at, lit))}
+                </Fragment>
               );
-            if (it.kind === "notice")
-              return (
-                <div key={i} className={"step" + lit}>
-                  <span className={"node " + (it.error ? "fault" : "note")} />
-                  <div className={"notice" + (it.error ? " error" : "")}>{it.text}</div>
-                </div>
-              );
-            const a = approvals[it.id];
-            if (a && it.status !== "awaiting") it = { ...it, status: "awaiting" }; // after a reload the snapshot only lists approvals
-            const n = nodeFor(it);
-            return (
-              <div key={it.id + i} className={"step " + (n.step || lit)}>
-                <span className={"node " + n.node} />
-                {n.step === "open" && <span className="blade" />}
-                <ToolCard t={it as ToolItem} />
-                {a && !canRun && <div className="notice warn" style={{ marginTop: 6 }}>Waiting for {conv?.owner || "the chat's owner"} to approve this.</div>}
-              </div>
-            );
+            }
+            return step(r.item, i, lit);
           })}
-          {running && !pending.length && (
+          {!running && sending.map((m) => (
+            <div key={m.nonce} className="step user-step unsent">
+              <span className="node user" />
+              <div className="who">{me?.display_name || me?.username || "You"}<span className="state">{chat.link === "lost" ? "Not sent yet: reconnecting" : "Sending"}</span></div>
+              <SentFiles files={m.files} />
+              {m.text && <div className="msg user">{m.text}</div>}
+            </div>
+          ))}
+          {running && !pending.length && !Object.keys(active).length && !(items[items.length - 1] as any)?.live && (
             <div className="step lit">
               <span className="node running" />
               <div className="thinking">Working…{liveModel && <span className="muted"> · Tether Auto: {liveModel}</span>}</div>
@@ -539,19 +470,27 @@ export default function Chat() {
           )}
           </div>}
           <div ref={endRef} />
+          {away && items.length > 0 && <button className="btn small to-latest" onClick={() => {
+            stick.current = true;
+            endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+          }}><Icon name="arrow" size={13} /> Latest</button>}
         </div>
 
-        {canRun && pending.length > 0 ? (
+        {chat.link === "lost" && <div className="link-lost" role="status"><span className="spin" /> Reconnecting to Tether. The agent keeps working, and this page catches up by itself.</div>}
+        <PlanPanel key={`plan-${cid}`} plan={plan} running={running} deciding={canRun && pending.length > 0} />
+        <QueueList queue={[...queue, ...(running ? sending.map((m, i) => ({ id: -1 - i, text: m.text, files: m.files, held: false })) : [])]}
+          deciding={canRun && pending.length > 0} canRun={canRun}
+          onEdit={(id) => send({ type: "queue_edit", id })} onRemove={(id) => send({ type: "queue_remove", id })}
+          onSend={() => { stick.current = true; send({ type: "queue_send" }); }} />
+
+        {canRun && pending.length > 0 && (
           <div className={"decision" + (pending[0].critical ? " critical" : "")}>
             <ApprovalCard key={pending[0].approval_id} a={pending[0]} more={pending.length - 1} onDecide={(d) => decide(pending[0], d)}
               preview={previews[pending[0].approval_id]}
-              onPreview={(command) => wsRef.current?.send(JSON.stringify({ type: "preview", approval_id: pending[0].approval_id, command }))} />
-            {/* Deny refuses this one command and the agent carries on; this ends the whole turn. */}
-            <button className="btn ghost small decision-stop" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}>
-              <Icon name="stop" size={13} /> Stop the agent
-            </button>
+              onPreview={(command) => send({ type: "preview", approval_id: pending[0].approval_id, command })} />
           </div>
-        ) : !canRun ? <div className="composer readonly">{!mine
+        )}
+        {!canRun ? <div className="composer readonly">{!mine
           ? `This is ${conv?.owner || "someone else"}'s chat. You can read it; only they can use it.`
           : "Your account is view-only. Ask an admin for the operator role to run the agent."}</div> : <div className="composer">
           <div className={"composer-box" + (dragging ? " dropping" : "")}
@@ -560,11 +499,14 @@ export default function Chat() {
             onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); } }}>
           <PendingFiles files={files} onRemove={removeFile} />
           <textarea
+            ref={box}
             aria-label="Message to the agent"
-            placeholder={hostIds.length > 1 ? `Ask about ${conv?.host_names?.join(", ")}…  (/help for commands)`
+            placeholder={pending.length ? "Message the agent (not an approval)"
+              : running ? "Message the agent (read after this step)"
+              : hostIds.length > 1 ? `Ask about ${conv?.host_names?.join(", ")}…  (/help for commands)`
               : conv?.host_name ? `Ask about ${conv.host_name}…  (/help for commands)` : "Describe the problem…  (/connect <server> attaches one)"}
             value={input}
-            rows={Math.min(8, Math.max(2, input.split("\n").length))}
+            rows={Math.min(8, Math.max(running ? 1 : 2, input.split("\n").length))}
             onChange={(e) => setInput(e.target.value)}
             onPaste={(e) => {
               if (e.clipboardData.files.length) {
@@ -573,7 +515,7 @@ export default function Chat() {
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 submit();
               }
@@ -591,9 +533,9 @@ export default function Chat() {
             {!running && items.length > 6 && <button className="btn ghost small" onClick={compact}
               title="Summarise the older messages so the model keeps the thread in a long chat (/compact). This happens by itself near the context limit.">
               <Icon name="compact" size={13} /><span className="btn-text"> Compact</span></button>}
-            {running ? (
-              <button className="btn danger small" onClick={() => wsRef.current?.send(JSON.stringify({ type: "stop" }))}><Icon name="stop" size={13} /> Stop</button>
-            ) : (
+            {/* Always in reach while the agent works, whatever is typed. It ends the turn; Deny and "Stop this command" don't. */}
+            {running && <button className="btn danger small" onClick={() => send({ type: "stop" })}><Icon name="stop" size={13} /> Stop the agent</button>}
+            {(!running || canSend) && (
               <button className="btn primary small" disabled={!canSend} title={uploading ? "Waiting for files to finish uploading" : undefined} onClick={submit}>Send <Icon name="send" size={13} /></button>
             )}
           </div>

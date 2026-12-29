@@ -66,6 +66,7 @@ export default function PrintChat({ id }: { id: number }) {
               return <div key={j} className="p-file">Attached: {b.name}</div>;
             if (m.role === "assistant" && b.type === "text" && b.text?.trim())
               return <div key={j} className="p-msg"><div className="p-who">Agent</div><div className="p-md"><ReactMarkdown remarkPlugins={[remarkGfm]}>{b.text}</ReactMarkdown></div></div>;
+            if (b.name === "update_plan") return null;
             if (b.type === "tool_use" || b.type === "server_tool_use") {
               const r = results.get(String(b.id));
               const meta = r?.meta || {};

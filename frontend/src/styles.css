@@ -322,7 +322,6 @@ a.file-chip:hover { border-color: var(--rule-3); background: var(--overlay); }
 /* the decision panel: a pending approval owns the bottom of the chat */
 .decision { border-top: 1px solid var(--amber); background: var(--amber-wash); padding: 14px 32px 16px; animation: rise .2s var(--ease); }
 .decision.critical { border-top-color: var(--red); background: var(--red-wash); }
-.decision .decision-stop { margin-top: 10px; color: var(--ink-2); }
 .approval { max-width: 940px; display: flex; flex-direction: column; gap: 10px; }
 .approval-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .approval-head .t { font-weight: 650; color: var(--amber-text); }
@@ -536,4 +535,55 @@ html.print-page, html.print-page body, html.print-page #root { background: #fff;
   .head-controls > .f:nth-child(3) { grid-column: 1 / -1; }
   .chat-head .tools { grid-column: 1 / -1; border-left: 0; padding: 6px 10px; }
   .ticket-panel { max-height: 50vh; overflow: auto; }
+}
+
+/* ---------- chat flow: plan, waiting messages, grouped steps ---------- */
+.plan, .queue-list, .link-lost { border-top: 1px solid var(--rule); padding: 8px 32px; }
+.plan + .queue-list { border-top-style: dashed; }
+.plan-head { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 940px; padding: 4px 0; border: 0; background: none; color: var(--ink); font: 500 13px/20px var(--sans); text-align: left; cursor: pointer; }
+.plan-head .chev, .group-head .chev { color: var(--ink-3); flex: none; transition: transform .15s var(--ease); }
+.plan-head[aria-expanded="true"] .chev, .group-head[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.plan-head:hover .chev, .group-head:hover .chev { color: var(--ink); }
+.plan-now { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-count { margin-left: auto; flex: none; font-weight: 400; font-size: 12.5px; color: var(--ink-3); }
+.plan ol { list-style: none; margin: 2px 0 6px; padding: 0 0 0 21px; max-width: 940px; max-height: 176px; overflow: auto; }
+.plan li { display: flex; gap: 10px; padding: 2px 0; font-size: 13px; line-height: 20px; color: var(--ink-2); }
+.plan li svg { flex: none; margin: 4px 0 0; color: var(--teal); }
+.plan li i { flex: none; width: 9px; height: 9px; margin: 6px 2px 0; border-radius: 50%; border: 2px solid var(--rule-3); }
+.plan li.done { color: var(--ink-3); }
+.plan li.doing { color: var(--ink); font-weight: 500; }
+.plan li.doing i { border-color: var(--teal); background: var(--teal); }
+
+.queue-head { display: flex; align-items: center; gap: 12px; min-height: 28px; max-width: 940px; font-size: 12.5px; color: var(--ink-3); }
+.queue-list.held { background: var(--amber-wash); border-top-color: var(--amber); }
+.queue-list.held .queue-head { color: var(--amber-text); }
+.queue-list ul { list-style: none; margin: 0; padding: 0; max-width: 940px; max-height: 168px; overflow: auto; }
+.queue-list li { display: flex; align-items: flex-start; gap: 4px; padding: 3px 0; }
+.queue-text { flex: 1; min-width: 0; padding: 4px 0; font-size: 13.5px; line-height: 20px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 68px; overflow: auto; }
+.queue-sending { padding: 4px 8px; }
+.queue-text .file-row { margin-top: 6px; }
+
+.link-lost { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--amber-text); }
+.group-step { padding-bottom: 14px; }
+.group-head { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 0; color: var(--ink-2); font: 500 13px/20px var(--sans); cursor: pointer; }
+.group-head:hover { color: var(--ink); }
+.node.group { border-color: var(--teal); }
+.node.group::before, .node.group::after { content: ""; position: absolute; left: 2px; right: 2px; height: 2px; background: var(--teal); }
+.node.group::before { top: 2px; } .node.group::after { bottom: 2px; }
+.tool-stop { margin-top: 8px; }
+.user-step.unsent .msg.user { border-style: dashed; color: var(--ink-2); }
+.messages { position: relative; }
+.to-latest { position: sticky; bottom: -28px; display: flex; margin: 0 auto; box-shadow: 0 6px 18px #0007; background: var(--overlay); }
+.to-latest svg { transform: rotate(90deg); }
+.decision { max-height: 62vh; overflow: auto; }
+
+.chat-mark { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--blue); }
+.chat-mark.wait { background: var(--amber); border-radius: 2px; }
+.chat-mark.bad { background: var(--red); }
+.nav-count { margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 3px; display: inline-grid; place-items: center; background: var(--amber); color: var(--amber-ink); font: 650 11px/1 var(--sans); font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) {
+  .plan, .queue-list, .link-lost { padding-left: 16px; padding-right: 16px; }
+  .plan ol, .queue-list ul { max-height: 128px; }
+  .composer-bar .tnum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .decision { max-height: 52vh; }
 }
