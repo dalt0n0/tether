@@ -67,8 +67,8 @@ export default function Users() {
               <tr key={u.id} className={u.disabled ? "muted" : ""}>
                 <td><b>{u.display_name || u.username}</b>{u.display_name && <div className="muted small">{u.username}</div>}
                   {u.username === me?.username && <span className="pill">you</span>}</td>
-                <td><span className={"pill " + (u.role === "admin" ? "blue" : u.role === "operator" ? "green" : "")}>{u.role}</span></td>
-                <td>{u.entra_linked ? <span className="pill blue">Entra</span> : u.mfa ? <span className="pill green">on</span> : <span className="pill warn">not set up</span>}</td>
+                <td><span className={"pill"}>{u.role}</span></td>
+                <td>{u.entra_linked ? <span className="pill">Entra</span> : u.mfa ? <span className="pill green">on</span> : <span className="pill">not set up</span>}</td>
                 <td className="small">{u.last_login ? fmtTime(u.last_login) : "never"}</td>
                 <td className="small">{u.disabled ? <span className="pill red">disabled</span> : u.must_change_password ? <span className="pill warn">{u.entra_linked ? "active" : "awaiting first sign-in"}</span> : "active"}</td>
                 <td className="row gap">

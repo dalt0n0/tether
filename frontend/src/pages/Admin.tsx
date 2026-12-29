@@ -199,7 +199,7 @@ function SignIn() {
           <label>Directory (tenant) ID<input value={s.tenant_id} onChange={(e) => setS({ ...s, tenant_id: e.target.value })} placeholder="00000000-0000-0000-0000-000000000000" /></label>
           <label>Application (client) ID<input value={s.client_id} onChange={(e) => setS({ ...s, client_id: e.target.value })} /></label>
         </div>
-        <label>Client secret {s.has_client_secret ? <span className="pill green">stored</span> : <span className="pill warn">not set</span>}
+        <label>Client secret {s.has_client_secret ? <span className="pill green">stored</span> : <span className="pill">not set</span>}
           <input type="password" autoComplete="off" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={s.has_client_secret ? "Blank keeps the stored secret" : "The secret's Value, not its ID"} />
         </label>
         <label className="check"><input type="checkbox" checked={s.enabled} onChange={(e) => setS({ ...s, enabled: e.target.checked })} /> Show “Sign in with Microsoft”</label>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api, fmtDur } from "./api";
 import Icon, { Mark } from "./components/Icon";
 import Login from "./pages/Login";
@@ -16,9 +16,10 @@ import MfaSetup from "./components/MfaSetup";
 import ChangePassword from "./components/ChangePassword";
 import { MeContext } from "./me";
 import { ActivityContext, useActivityFeed } from "./activity";
+import { ChatsContext, useChatList } from "./chats";
+import ChatList from "./components/ChatList";
 
 const NAV = [
-  ["/chat", "Chat", "chat"],
   ["/sessions", "Sessions", "sessions"],
   ["/dashboard", "Dashboard", "dashboard"],
   ["/workflows", "Workflows", "workflows"],
@@ -26,7 +27,8 @@ const NAV = [
   ["/admin", "Admin", "admin"],
 ] as const;
 
-/** Your live connect-back sessions, drawn as short energized line segments. */
+/** Your connected servers, drawn as short energized line segments. */
+const left = (s: number) => (s < 300 ? fmtDur(s) : `${Math.round(s / 60)} min left`);
 function LiveSessions() {
   const [rows, setRows] = useState<any[]>([]);
   const [now, setNow] = useState(Date.now() / 1000);
@@ -39,13 +41,12 @@ function LiveSessions() {
   const skew = rows[0]?.now ? rows[0].now - Date.now() / 1000 : 0;
   return (
     <div className="nav-live">
-      <div className="label">Live sessions</div>
-      {!rows.length && <div className="none">None open</div>}
+      <div className="nav-live-head"><span>Connected servers</span><Link to="/sessions">{rows.length ? "Connect another" : "Connect one"}</Link></div>
       {rows.map((s) => (
         <NavLink key={s.host_id} to={`/console/${s.host_id}`} className="live-seg" title={`${s.name}: open console`}>
           <span className={"seg-line" + (s.busy ? " busy" : "")} />
           <span className="nowrap" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{s.name}</span>
-          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? fmtDur(s.idle_closes_at - now - skew) : ""}</span>
+          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? left(s.idle_closes_at - now - skew) : ""}</span>
         </NavLink>
       ))}
     </div>
@@ -77,7 +78,9 @@ export default function App() {
   const nav = useNavigate();
   const loc = useLocation();
   useEffect(() => setNavOpen(false), [loc.pathname]);
-  const feed = useActivityFeed(!!me && me.role !== "viewer" && !me.must_change_password && !(me.require_mfa && !me.mfa_enabled));
+  const ready = !!me && !me.must_change_password && !(me.require_mfa && !me.mfa_enabled);
+  const feed = useActivityFeed(ready && me.role !== "viewer");
+  const chats = useChatList(ready, feed.chats);
   const asking = Object.values(feed.chats).filter((c) => c.state === "waiting").length;
   const askingMark = asking > 0 && <span className="nav-count" aria-label={`${asking} waiting for your approval`}>{asking}</span>;
 
@@ -118,6 +121,7 @@ export default function App() {
   return (
     <MeContext.Provider value={me}>
     <ActivityContext.Provider value={feed}>
+    <ChatsContext.Provider value={chats}>
     <div className="shell">
       <header className="topbar">
         <button className="btn ghost small" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><Icon name="menu" size={18} /></button>
@@ -125,18 +129,21 @@ export default function App() {
         {askingMark}
       </header>
       {navOpen && <div className="nav-scrim" onClick={() => setNavOpen(false)} />}
-      <aside className={"nav" + (navOpen ? " open" : "")}>
-        <div className="brand">
-          <Mark /> Tether
+      <aside className={"nav" + (navOpen ? " open" : "")} onClick={(e) => (e.target as Element).closest("a") && setNavOpen(false)}>
+        <div className="nav-top">
+          <Link to="/chat" className="brand"><Mark /> Tether</Link>
+          {me.role !== "viewer" && <Link to="/chat" className="btn small"><Icon name="plus" size={13} /> New chat</Link>}
         </div>
-        {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, icon]) => (
-          <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
-            <Icon name={icon} size={17} />
-            {label}
-            {to === "/chat" && askingMark}
-          </NavLink>
-        ))}
+        <ChatList />
         {me.role !== "viewer" && <LiveSessions />}
+        <nav className="nav-pages" aria-label="Pages">
+          {NAV.filter(([to]) => (to !== "/admin" || isAdmin) && (to !== "/workflows" || me.workflows_enabled)).map(([to, label, icon]) => (
+            <NavLink key={to} to={to} className={({ isActive }) => "navlink" + (isActive ? " active" : "")}>
+              <Icon name={icon} size={16} />
+              {label}
+            </NavLink>
+          ))}
+        </nav>
         <div className="nav-foot">
           {!me.has_provider && (
             <NavLink to={me.provider_mode === "personal" ? "/settings" : isAdmin ? "/admin/providers" : "/settings"} className="nav-warn">
@@ -145,9 +152,8 @@ export default function App() {
             </NavLink>
           )}
           {isAdmin && <UpdateNotice />}
-          <div className="kbd-hint"><kbd>Ctrl</kbd><kbd>K</kbd> <span>command bar</span></div>
           <div className="me-row">
-            <div style={{ minWidth: 0 }}><b>{me.display_name || me.username}</b><br /><span>{me.role}</span></div>
+            <div className="me-name"><b>{me.display_name || me.username}</b><span>{me.role}</span></div>
             <button
               className="btn ghost small" title="Sign out" aria-label="Sign out"
               onClick={async () => {
@@ -159,7 +165,10 @@ export default function App() {
               <Icon name="signout" size={15} />
             </button>
           </div>
-          {me.version && <div className="version" title="Tether version">Tether v{me.version}</div>}
+          <div className="nav-small">
+            <span><kbd>Ctrl</kbd> <kbd>K</kbd> commands</span>
+            {me.version && <span className="version" title="Tether version">v{me.version}</span>}
+          </div>
         </div>
       </aside>
       <main className="main">
@@ -183,6 +192,7 @@ export default function App() {
       </main>
       <CommandPalette />
     </div>
+    </ChatsContext.Provider>
     </ActivityContext.Provider>
     </MeContext.Provider>
   );

@@ -98,6 +98,13 @@ BUILTIN_TOOLS = [
             "properties": {
                 "command": {"type": "string", "description": "The command or script to run."},
                 "purpose": {"type": "string", "description": "One short sentence: why you are running this."},
+                "changes": {"type": "array", "description": "Only for a command that changes something: each thing it changes.",
+                            "items": {"type": "object", "properties": {
+                                "what": {"type": "string", "description": "The setting, service, file or object."},
+                                "now": {"type": "string", "description": "Its value as you read it, or 'not checked'."},
+                                "after": {"type": "string", "description": "Its value once the command has run."}},
+                                "required": ["what", "now", "after"]}},
+                "undo": {"type": "string", "description": "Only for a command that changes something: how to put it back, or that it can't be undone."},
                 "host": {"type": "string", "description": "Host name from list_hosts. Omit to use the attached host."},
                 "hosts": {"type": "array", "items": {"type": "string"},
                           "description": f"Several host names: run the same command on each (at most {MAX_HOSTS_PER_CALL})."},
@@ -333,6 +340,10 @@ class ConversationRunner:
     def activity(self, state: str | None = None, **extra) -> dict:
         c = db.one("SELECT title, owner_id FROM conversations WHERE id=?", (self.conv_id,)) or {}
         state = state or ("waiting" if self.pending else "running" if self.running else "idle")
+        if state == "waiting" and self.pending_events:  # what is asked, and since when, for the list of chats
+            first = next(iter(self.pending_events.values()))
+            ask = (first["input"] or {}).get("purpose")
+            extra = {"since": first["asked"], "now": time.time(), "ask": ask[:200] if isinstance(ask, str) else "", **extra}
         return {"type": "chat", "id": self.conv_id, "title": c.get("title") or "", "state": state,
                 "owner_id": c.get("owner_id"), **extra}
 
@@ -530,7 +541,7 @@ class ConversationRunner:
     def _say(self, text: str, files: list[dict]) -> None:
         """Put the engineer's message into the conversation and show it on every open page."""
         self._append("user", files + ([{"type": "text", "text": text, "at": db.now()}] if text.strip() else []))
-        self.emit({"type": "user_message", "text": text if text.strip() else "", "files": files})
+        self.emit({"type": "user_message", "text": text if text.strip() else "", "files": files, "at": db.now()})
         if self.conv()["title"] in ("New conversation", ""):
             title = (text.strip().splitlines() or [", ".join(f["name"] for f in files)])[0][:70]
             db.ex("UPDATE conversations SET title=? WHERE id=?", (title, self.conv_id))
@@ -644,11 +655,12 @@ class ConversationRunner:
         lines += [
             "How to work:",
             "- Start with read-only discovery. Form a hypothesis, gather evidence, then act.",
-            "- Fill in `purpose` for every command; the engineer sees it in the approval card.",
+            "- Fill in `purpose` for every command; the engineer sees it in the approval card. For a "
+            "command that changes something, also fill in `changes` and `undo`: the card shows them beside the command.",
             "- Keep output small: Select-Object the properties you need, filter early, use -First/Select -First. You get "
             "only the start and the end of a very long result.",
             "- The engineer's messages start with the time they were sent (UTC). For the time now, ask the server.",
-            "- Before any change, say what it will do and how to roll it back. After a change, verify it worked.",
+            "- Before any change, know what it will do and how to roll it back. After a change, verify it worked.",
             "- Prefer one well-built command over many tiny ones, but do not chain unrelated risky changes together.",
             "- If a command is denied, do not retry it in another form; ask or propose alternatives.",
             "- Use render_chart for numeric comparisons and tables of findings.",
@@ -977,7 +989,7 @@ class ConversationRunner:
         self.pending[aid] = fut
         ev = {"type": "approval_request", "approval_id": aid, "tool_use_id": call.id, "tool": call.name,
               "input": call.input, "risk": p.risk, "reason": p.reason, "target": p.target, "command": p.command,
-              "critical": p.critical, "can_always": bool(p.always_key) and not critical}
+              "critical": p.critical, "can_always": bool(p.always_key) and not critical, "asked": time.time()}
         self.pending_events[aid] = ev
         self.emit(ev)
         self._announce("waiting")

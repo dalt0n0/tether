@@ -62,7 +62,7 @@ export default function Audit() {
                   <td>{r.host}</td>
                   <td>{r.tool}</td>
                   <td className="cmd-cell"><code>{(r.command || "").slice(0, 140)}</code></td>
-                  <td>{r.risk && <span className={"pill " + (r.risk === "write" ? "red" : "green")}>{r.risk}</span>}</td>
+                  <td>{r.risk && <span className={"pill"}>{r.risk}</span>}</td>
                   <td className="small">{r.decision}</td>
                   <td>{r.ok ? <span className="pill green">ok</span> : <span className="pill red">fail</span>}</td>
                   <td className="small nowrap">{r.duration_ms ? `${(r.duration_ms / 1000).toFixed(1)}s` : ""}</td>

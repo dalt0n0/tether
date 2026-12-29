@@ -104,7 +104,9 @@ async def chat(req: Request):
         events = tool_reply("remote_powershell", {"command": "Restart-Service Spooler", "purpose": "restart",
                                                   "hosts": ["WEB01", "SQL01"]})
     elif "single change" in q and not tools_done:
-        events = tool_reply("remote_powershell", {"command": "Restart-Service Spooler", "purpose": "again", "host": "WEB01"})
+        events = tool_reply("remote_powershell", {"command": "Restart-Service Spooler", "purpose": "again", "host": "WEB01",
+                                                  "changes": [{"what": "Spooler", "now": "Running", "after": "Restarted"}],
+                                                  "undo": "nothing to undo"})
     elif "missing host" in q and not tools_done:
         events = tool_reply("remote_powershell", {"command": "Get-Date", "purpose": "x", "hosts": ["WEB01", "NOPE99"]})
     else:
@@ -257,7 +259,7 @@ def main():
         metas = json.loads(rows[0]["meta"])["tools"]
         msgs = [{"role": r["role"], "content": json.loads(r["content"])} for r in db.q("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (other,))]
         t = summaries.transcript(msgs, metas)
-        assert "AGENT PROPOSED on WEB01" in t and "THE ENGINEER EDITED IT AND RAN:\nRestart-Service Spooler -Verbose" in t, t
+        assert "AGENT PROPOSED on WEB01 (again; to undo: nothing to undo)" in t and "THE ENGINEER EDITED IT AND RAN:\nRestart-Service Spooler -Verbose" in t, t
 
         # a preview that can't run says why
         preview_reply["text"] = f"{preview.MARK}\n- shutdown.exe is a Application, which has no -WhatIf"
@@ -277,6 +279,13 @@ def main():
             raise AssertionError("bob reached alice's chat")
         except WebSocketDisconnect:
             pass
+
+        # a ticket may also be pasted before the first message, when the chat is made
+        n = db.one("SELECT COUNT(*) AS n FROM conversations")["n"]
+        assert alice.post("/api/conversations", json={"model": "gpt-mock", "connection_id": conn, "ticket": "x" * 20_001}).status_code == 400
+        assert db.one("SELECT COUNT(*) AS n FROM conversations")["n"] == n, "a refused chat was made anyway"
+        r = alice.post("/api/conversations", json={"model": "gpt-mock", "connection_id": conn, "ticket": " #5 ACME ", "web_search": True}).json()
+        assert r["ticket"] == "#5 ACME" and r["web_search"] == 1 and r["title"] == "New conversation"
 
         # ---- the ticket: pasted into the chat, given to the model as information; the note is written from it
         assert alice.patch(f"/api/conversations/{cid}", json={"ticket": "x" * 20_001}).status_code == 400

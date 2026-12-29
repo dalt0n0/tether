@@ -15,6 +15,11 @@ export default function Dashboard() {
   }, [days]);
   if (!s) return <div className="page muted">Loading…</div>;
   const T = s.totals;
+  const byDay = (rows: any[]) => rows.map((r) => { // "2026-12-16" to "Dec 16", without a time zone shifting the day
+    const [y, m, d] = String(r.day).split("-").map(Number);
+    return { ...r, day: new Date(y, m - 1, d).toLocaleDateString(undefined, { month: "short", day: "numeric" }) };
+  });
+  const RED = "#e5534b", TEAL = "#4fb8a0";
   const tiles = [
     ["Servers", T.hosts], ["Open sessions", T.active_sessions], ["Conversations", T.conversations],
     ["Commands run", T.commands], ["Tokens", T.tokens.toLocaleString()], ["MCP tools", T.mcp_tools],
@@ -34,10 +39,10 @@ export default function Dashboard() {
         ))}
       </div>
       <div className="dash-grid">
-        <Chart spec={{ type: "area", title: "Tokens per day", data: s.tokens_by_day, x_key: "day", y_keys: ["input", "output"], stacked: true }} />
-        <Chart spec={{ type: "bar", title: "Commands per day", data: s.commands_by_day, x_key: "day", y_keys: ["ok", "failed"], stacked: true }} />
+        <Chart spec={{ type: "area", title: "Tokens per day", data: byDay(s.tokens_by_day), x_key: "day", y_keys: ["input", "output"], stacked: true }} />
+        <Chart spec={{ type: "bar", title: "Commands per day", data: byDay(s.commands_by_day), x_key: "day", y_keys: ["ok", "failed"], stacked: true }} columns colors={{ ok: TEAL, failed: RED }} />
         <Chart spec={{ type: "pie", title: "Tokens by model", data: s.tokens_by_model, x_key: "model", y_keys: ["tokens"] }} />
-        <Chart spec={{ type: "hbar", title: "Commands by host", data: s.commands_by_host, x_key: "host", y_keys: ["commands"] }} />
+        <Chart spec={{ type: "hbar", title: "Commands by server", data: s.commands_by_host, x_key: "host", y_keys: ["commands"] }} />
         <Chart spec={{ type: "pie", title: "Approval decisions", data: s.decisions, x_key: "decision", y_keys: ["count"] }} />
         <div className="chart-card">
           <div className="chart-title">Live sessions</div>

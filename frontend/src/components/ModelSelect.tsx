@@ -24,6 +24,7 @@ export const AUTO_LABEL = "Tether Auto"; // not a provider's own "auto" model (H
 
 let cache: ConnectionModels[] | null = null;
 let autoCache: AutoInfo | null = null;
+let defaultCache = ""; // what the server starts a chat on when no model was picked
 const LAST = "tether-last-model";
 
 const RETIRED = ["sonnet", "opus", "haiku"]; // Hatz aliases offered by older versions: no longer picked by default
@@ -42,10 +43,11 @@ export function useModels() {
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(!!cache);
   const load = (refresh = false) =>
-    api<{ connections: ConnectionModels[]; auto: AutoInfo | null }>(`/api/models${refresh ? "?refresh=true" : ""}`)
+    api<{ connections: ConnectionModels[]; auto: AutoInfo | null; default?: string }>(`/api/models${refresh ? "?refresh=true" : ""}`)
       .then((r) => {
         cache = r.connections;
         autoCache = r.auto;
+        defaultCache = r.default || "";
         setConns(r.connections);
         setAuto(r.auto);
         setError("");
@@ -62,12 +64,13 @@ export function clearModelCache() {
   cache = null;
 }
 
-export default function ModelSelect({ value, connectionId, onChange, sharedOnly = false, allowAuto = true }: {
+export default function ModelSelect({ value, connectionId, onChange, sharedOnly = false, allowAuto = true, showDefault = false }: {
   value: string;
   connectionId?: number | null;
   onChange: (model: string, connectionId: number | null) => void;
   sharedOnly?: boolean; // admin settings that apply to everyone pick from shared connections
   allowAuto?: boolean;
+  showDefault?: boolean; // nothing picked: name the model the chat will start on
 }) {
   const all = useModels();
   const { error, loaded, reload } = all;
@@ -88,6 +91,8 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
     ...c,
     models: c.models.filter((m) => !ql || `${m.id} ${m.name} ${m.group}`.toLowerCase().includes(ql)),
   })), [conns, ql]);
+  const start = !value && showDefault
+    ? (defaultCache === AUTO && auto ? AUTO_LABEL : (conns.flatMap((c) => c.models).find((m) => m.id === defaultCache) || conns.flatMap((c) => c.models)[0])?.name) : "";
   const isAuto = value === AUTO;
   const pick = (m: string, cid: number | null) => {
     localStorage.setItem(LAST, JSON.stringify({ model: m, connection_id: cid }));
@@ -104,8 +109,8 @@ export default function ModelSelect({ value, connectionId, onChange, sharedOnly 
       <button className="btn select" onClick={() => setOpen(!open)}
         title={isAuto ? (auto ? `${AUTO_LABEL}: Tether switches between ${auto.fast} for quick questions and ${auto.strong} for diagnosis and changes` : `${AUTO_LABEL} isn't set up any more: pick a model`)
           : active ? `Model, via ${active.label}` : "Model"}>
-        {isAuto ? <><Icon name="auto" size={13} /> {AUTO_LABEL}</> : current?.name || value || "Pick a model"}
-        {multi && active && !isAuto && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
+        {isAuto ? <><Icon name="auto" size={13} /> {AUTO_LABEL}</> : current?.name || value || start || "Pick a model"}
+        {multi && active && value && !isAuto && <span className="muted small"> · {active.label}</span>} <Icon name="chevron" size={12} className="chev-down" />
       </button>
       {open && (
         <div className="menu wide">

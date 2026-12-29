@@ -443,6 +443,7 @@ def main():
                     ev = p.until("approval_request")[-1]
                     states = [mine.receive_json() for _ in range(2)]
                     assert [s["state"] for s in states] == ["running", "waiting"] and states[1]["title"] == "change c"
+                    assert states[1]["ask"] == "test" and 0 <= states[1]["now"] - states[1]["since"] < 5 and "since" not in states[0], states
                     assert "owner_id" not in states[0]
                     assert [c["waiting"] for c in admin.get("/api/conversations").json() if c["id"] == cid] == [True]
                     # An admin may read the chat, but not steer it.
@@ -451,7 +452,8 @@ def main():
                         watching.send(**m)
                         assert "Only the person" in watching.until("error")[-1]["message"]
                     with admin.websocket_connect("/ws/activity", headers=ORIGIN) as again:
-                        assert [c["state"] for c in again.receive_json()["chats"]] == ["waiting"]
+                        late = again.receive_json()["chats"]
+                        assert [c["state"] for c in late] == ["waiting"] and late[0]["since"] == states[1]["since"] == ev["asked"], late
                     p.send(type="approval", approval_id=ev["approval_id"], decision="deny")
                     p.until("turn_end")
                     states = [mine.receive_json() for _ in range(2)]

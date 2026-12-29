@@ -1412,9 +1412,12 @@ def list_conversations(all: bool = False, owner: int | None = None, user=User):
 @app.post("/api/conversations")
 async def create_conversation(body: ConvIn, user=Operator):
     model, conn_id = (body.model, body.connection_id) if body.model else await _default_choice(user, body.connection_id)
+    ticket = (body.ticket or "").strip()
+    if len(ticket) > MAX_TICKET:
+        raise HTTPException(400, f"Ticket text is limited to {MAX_TICKET:,} characters")
     cid = _new_conversation(body.title, model, body.mode, body.host_id, user, conn_id, body.host_ids)
-    if body.web_search:
-        db.ex("UPDATE conversations SET web_search=1 WHERE id=?", (cid,))
+    if body.web_search or ticket:
+        db.ex("UPDATE conversations SET web_search=?, ticket=? WHERE id=?", (1 if body.web_search else 0, ticket, cid))
     return _conv_out(db.one("SELECT * FROM conversations WHERE id=?", (cid,)))
 
 

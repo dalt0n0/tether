@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
-import { toolLabel } from "../components/ToolCard";
+import { claims, toolLabel } from "../components/ToolCard";
 import { Mark } from "../components/Icon";
 
 /** A clean, light print layout of one chat. The browser's Print > Save as PDF makes the file: no server-side PDF. */
@@ -81,6 +81,7 @@ export default function PrintChat({ id }: { id: number }) {
                     {r?.is_error && <span className="p-tag p-bad">failed</span>}
                   </div>
                   {shell && b.input?.purpose && <div className="p-purpose">{b.input.purpose}</div>}
+                  {shell && claims(b.input).undo && <div className="p-purpose">To undo: {claims(b.input).undo}</div>}
                   {shell && meta.command && meta.command !== b.input?.command && <div className="p-purpose">Edited by the engineer before it ran. Proposed: <code>{b.input?.command}</code></div>}
                   <pre className="print-pre p-cmd">{shell ? meta.command || b.input?.command : b.name === "web_search" ? b.input?.query : JSON.stringify(b.input, null, 2)}</pre>
                   {outputs && body && <pre className="print-pre p-out">{body.length > 6000 ? body.slice(0, 6000) + `\n[... ${(body.length - 6000).toLocaleString()} more characters]` : body}</pre>}

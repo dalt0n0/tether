@@ -57,7 +57,7 @@ export function QueueList({ queue, deciding, canRun, onEdit, onRemove, onSend }:
     <section className={"queue-list" + (held ? " held" : "")} aria-label="Messages waiting for the agent">
       <div className="queue-head">
         <span>{held ? `Not sent: the agent stopped before reading ${held === 1 ? "this" : "these"}`
-          : deciding ? "Waiting: the agent reads this after you decide below" : "Waiting: the agent reads this after the current step"}</span>
+          : deciding ? "Waiting: the agent reads this after you decide" : "Waiting: the agent reads this after the current step"}</span>
         {held > 0 && canRun && <button className="btn small" onClick={onSend}>Send now</button>}
       </div>
       <ul>

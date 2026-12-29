@@ -23,7 +23,7 @@ export default function HostPicker({ hosts, value, onChange }: {
   const names = value.map((id) => byId.get(id)?.name || `#${id}`);
   const shown = hosts.filter((h) => h.connected || value.includes(h.id));
   const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id].slice(0, MAX_HOSTS));
-  const label = !names.length ? "None attached" : names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`;
+  const label = !names.length ? "No server" : names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`;
   return (
     <div className="dropdown host-picker" ref={ref}>
       <button className="btn select" aria-haspopup="true" aria-expanded={open} onClick={() => setOpen(!open)}

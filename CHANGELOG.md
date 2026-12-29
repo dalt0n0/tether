@@ -17,8 +17,9 @@ what each kind of version bump means.
   display only: every command still goes through the chat's approval mode.
 - **Stop this command** ends the command that is running and lets the agent carry on. **Stop the agent** still ends
   the whole task. Running commands show their elapsed time.
-- **See which chats need you.** The chat list marks chats that are working, waiting for approval, finished or failed;
-  the sidebar and the browser tab show when an approval is waiting. **Settings > Account > Alerts on this browser**
+- **See which chats need you.** The sidebar lists your chats on every page. **Needs you** comes first, longest wait at the
+  top, with what the agent wants to do; then chats that are working, then the rest by day. The browser tab shows when an
+  approval is waiting. **Settings > Account > Alerts on this browser**
   adds desktop alerts while Tether is open in a tab. No outside notification service is involved.
 - **Prompt caching.** On Claude models (Anthropic, Bedrock, OpenRouter, and Hatz if it accepts it) Tether asks the provider
   to cache the conversation, so each step pays full price only for what is new. Details that change during a chat now
@@ -26,13 +27,17 @@ what each kind of version bump means.
   without it. The chat and **Admin > Usage** show the cached share of the input.
 - **Limits on token use**, under **Admin > Agent settings**: a chat is also compacted once the model reads 400,000 tokens
   per step, and the model gets at most 20,000 characters of one command's output (its start and end).
-- More than three read-only steps in a row fold into one line. Changes, failures and charts always stay visible.
+- Three or more read-only steps in a row fold into one line that says what they were for. Changes, failures and charts
+  always stay visible.
+- **What changes, and how to undo it.** The agent is asked to state the values now and after a change and how to roll it
+  back; the approval card, the export and the ticket note use them. The exact command always stays on the card. If the
+  agent gives no undo, the card says so.
 - **Update notices.** Admins see "Update available" in the sidebar when a newer release is out. **Admin > Updates** has the
   release notes and the backup and install commands to paste on the host. Tether asks GitHub twice a day; that can be
   turned off there. It never installs anything itself.
-- **Several servers in one chat.** Attach up to 20 servers from the new **Servers** menu or with `/connect`. The
+- **Several servers in one chat.** Attach up to 20 servers when you start the chat, from the server menu under its title, or with `/connect`. The
   agent runs read-only checks on all of them at once, with each server's output under its name and an audit row
-  per server. A change on several servers needs one approval; *Allow every command on these servers* covers
+  per server. A change on several servers needs one approval; *Allow every command in this chat* covers
   each of them. `/detach` removes a server.
 - **Preview before you approve.** The **Preview** button on an approval card runs the command, or your edited
   version, with `-WhatIf` on each target server and shows what it would change. On the server, Tether first parses
@@ -50,13 +55,23 @@ what each kind of version bump means.
 - **Ticket box and ticket note.** Paste the ticket into a chat and the agent reads it as background. **Write ticket
   note** produces a plain-text internal note for the PSA (findings, actions with times, rollback, follow-up,
   time) from the chat and its audit log.
-- **Export to PDF.** **Export** opens a print layout of the chat (ticket, note, every command and its output) to
+- **Export to PDF.** **More > Export as PDF** opens a print layout of the chat (ticket, note, every command and its output) to
   save as a PDF from the browser.
 - **Scanned PDFs.** Pages with an image and almost no text are rendered at upload and sent as page images (up to
   20 per PDF) to providers that receive PDFs as text, Hatz included.
 
 ### Changed
 
+- **Redesigned chat.** The approval card sits on the line at the step that is waiting, instead of in a panel at the bottom.
+  Each step leads with what it is for, with the command under it, and names its server only when it isn't the chat's own.
+  The header shows the chat's title on up to two lines, with the server, model and ticket; web search, the console, export and compact moved to
+  **More**.
+- *Allow every command* moved from a button beside **Approve and run** into the card's **⋯** menu, with a sentence on what it
+  does.
+- **Starting a chat** needs no setup first. A single connected server is already picked, several are offered as buttons, and
+  the chat is created when you send the first message, so no empty chats are left behind.
+- Amber now only marks things waiting for a person, and red only faults: a failed command is red in the dashboard, and a
+  missing second factor or an *off* setting is no longer coloured. Dashboard days read "Dec 16".
 - **No more model aliases.** The model menu no longer lists `sonnet` / `opus` / `haiku` for Hatz, and new chats
   no longer fall back to `sonnet`. A new chat starts on the admin's default model, which is now saved together
   with its connection, or else on the first model of the first connection its person can use. `DEFAULT_MODEL`

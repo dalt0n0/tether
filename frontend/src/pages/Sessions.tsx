@@ -67,10 +67,6 @@ export default function Sessions() {
     }
   };
   const srvNow = now + skew.current;
-  const startChat = async (hid: number) => {
-    const c = await api("/api/conversations", { body: { host_id: hid } });
-    nav(`/chat/${c.id}`);
-  };
 
   return (
     <div className="page">
@@ -82,7 +78,7 @@ export default function Sessions() {
       {can("operator") && <div className="card">
         <div className="row gap wrap">
           <b>Connect a server</b>
-          <input className="grow" style={{ maxWidth: 280 }} placeholder="Name (optional, defaults to the computer name)" value={label} onChange={(e) => setLabel(e.target.value)} />
+          <input className="grow" style={{ maxWidth: 360 }} placeholder="Name (optional, defaults to the computer name)" value={label} onChange={(e) => setLabel(e.target.value)} />
           <button className="btn primary" onClick={newCode}>{join ? "New command" : "Create connect command"}</button>
         </div>
         {err && <div className="error">{err}</div>}
@@ -115,7 +111,7 @@ export default function Sessions() {
               <div className="top">
                 <span className={"seg-line" + (s.busy ? " busy" : "")} />
                 <b>{s.name}</b>
-                {s.info.Elevated === true || s.info.Elevated === "True" ? <span className="pill green">admin</span> : <span className="pill warn">not elevated</span>}
+                {s.info.Elevated === true || s.info.Elevated === "True" ? <span className="pill green">admin</span> : <span className="pill">not elevated</span>}
                 {s.busy && <span className="pill green pulse">running</span>}
               </div>
               <div className="muted small">{s.info.OS} · {s.info.User}</div>
@@ -125,7 +121,7 @@ export default function Sessions() {
                 <span className="muted"> (hard limit {fmtDur(s.max_closes_at - srvNow)})</span>
               </div>
               {can("operator") && <div className="row gap">
-                <button className="btn primary small" onClick={() => startChat(s.host_id)}>Troubleshoot</button>
+                <button className="btn primary small" onClick={() => nav(`/chat?host=${s.host_id}`)}>Troubleshoot</button>
                 <button className="btn small" onClick={() => nav(`/console/${s.host_id}`)}>Console</button>
                 <span className="grow" />
                 <button className="btn ghost small danger-text" onClick={async () => {

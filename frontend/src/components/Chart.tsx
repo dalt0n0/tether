@@ -3,7 +3,7 @@ import {
   RadialBar, RadialBarChart, PolarAngleAxis, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 
-export const PALETTE = ["#4fb8a0", "#7fb2e0", "#e0a23a", "#b9a3e6", "#e5534b", "#9fb1bc", "#d98e6f", "#79c7d9"];
+export const PALETTE = ["#4fb8a0", "#7fb2e0", "#b9a3e6", "#9fb1bc", "#d98e6f", "#79c7d9", "#e0a23a", "#e5534b"];
 
 export interface ChartSpec {
   type: "bar" | "hbar" | "line" | "area" | "pie" | "gauge" | "table";
@@ -30,11 +30,17 @@ function gaugeColor(pct: number) {
   return pct >= 90 ? "#e5534b" : pct >= 75 ? "#e0a23a" : "#4fb8a0";
 }
 
-export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?: number }) {
+const axis = (v: any) => (typeof v === "number" && Math.abs(v) >= 10_000 ? `${Math.round(v / 100) / 10}k` : v);
+
+/** colors: fixed colours by series or slice name, where a name has a meaning (failed is red). columns: upright bars however many. */
+export default function Chart({ spec, height = 280, colors = {}, columns = false }: { spec: ChartSpec; height?: number; colors?: Record<string, string>; columns?: boolean }) {
   if (!spec?.data?.length) return <div className="muted small">No data for chart “{spec?.title}”.</div>;
   const { x, ys } = inferKeys(spec);
   const unit = spec.unit || "";
-  const fmt = (v: any) => (typeof v === "number" ? `${Math.round(v * 100) / 100}${unit}` : v);
+  const fmt = (v: any) => (typeof v === "number" ? `${(Math.round(v * 100) / 100).toLocaleString()}${unit}` : v);
+
+  const tick = unit ? fmt : axis;
+  const color = (k: string, i: number) => (Object.hasOwn(colors, k) ? colors[k] : PALETTE[i % PALETTE.length]);
 
   let body: React.ReactNode;
   if (spec.type === "table") {
@@ -81,7 +87,7 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
       <ResponsiveContainer width="100%" height={height}>
         <PieChart>
           <Pie data={spec.data} dataKey={ys[0]} nameKey={x} innerRadius="45%" outerRadius="80%" paddingAngle={2}>
-            {spec.data.map((_, i) => <Cell key={i} fill={PALETTE[i % PALETTE.length]} stroke="none" />)}
+            {spec.data.map((d, i) => <Cell key={i} fill={color(String(d[x]), i)} stroke="none" />)}
           </Pie>
           <Tooltip contentStyle={tooltipStyle} formatter={fmt} />
           <Legend />
@@ -89,7 +95,7 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
       </ResponsiveContainer>
     );
   } else {
-    const horizontal = spec.type === "hbar" || (spec.type === "bar" && spec.data.length > 8);
+    const horizontal = spec.type === "hbar" || (spec.type === "bar" && !columns && spec.data.length > 8);
     const common = { data: spec.data, margin: { top: 8, right: 16, left: 4, bottom: 4 } };
     const grid = <CartesianGrid stroke="#222b32" vertical={false} />;
     const tip = <Tooltip contentStyle={tooltipStyle} formatter={fmt} cursor={{ fill: "#ffffff06" }} />;
@@ -100,10 +106,10 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
           <LineChart {...common}>
             {grid}
             <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
-            <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
+            <YAxis stroke="#85939d" fontSize={12} tickFormatter={tick} />
             {tip}
             {legend}
-            {ys.map((k, i) => <Line key={k} type="monotone" dataKey={k} stroke={PALETTE[i % PALETTE.length]} strokeWidth={2} dot={false} />)}
+            {ys.map((k, i) => <Line key={k} type="monotone" dataKey={k} stroke={color(k, i)} strokeWidth={2} dot={false} />)}
           </LineChart>
         </ResponsiveContainer>
       );
@@ -113,12 +119,12 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
           <AreaChart {...common}>
             {grid}
             <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
-            <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
+            <YAxis stroke="#85939d" fontSize={12} tickFormatter={tick} />
             {tip}
             {legend}
             {ys.map((k, i) => (
               <Area key={k} type="monotone" dataKey={k} stackId={spec.stacked ? "s" : undefined}
-                stroke={PALETTE[i % PALETTE.length]} fill={PALETTE[i % PALETTE.length]} fillOpacity={0.25} />
+                stroke={color(k, i)} fill={color(k, i)} fillOpacity={0.25} />
             ))}
           </AreaChart>
         </ResponsiveContainer>
@@ -131,19 +137,19 @@ export default function Chart({ spec, height = 280 }: { spec: ChartSpec; height?
             {grid}
             {horizontal ? (
               <>
-                <XAxis type="number" stroke="#85939d" fontSize={12} tickFormatter={fmt} />
+                <XAxis type="number" stroke="#85939d" fontSize={12} tickFormatter={tick} />
                 <YAxis type="category" dataKey={x} stroke="#85939d" fontSize={12} width={150} />
               </>
             ) : (
               <>
                 <XAxis dataKey={x} stroke="#85939d" fontSize={12} />
-                <YAxis stroke="#85939d" fontSize={12} tickFormatter={fmt} />
+                <YAxis stroke="#85939d" fontSize={12} tickFormatter={tick} />
               </>
             )}
             {tip}
             {legend}
             {ys.map((k, i) => (
-              <Bar key={k} dataKey={k} stackId={spec.stacked ? "s" : undefined} fill={PALETTE[i % PALETTE.length]}
+              <Bar key={k} dataKey={k} stackId={spec.stacked ? "s" : undefined} fill={color(k, i)}
                 radius={horizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]} maxBarSize={42} />
             ))}
           </BarChart>

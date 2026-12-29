@@ -2,7 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { useLocation, useNavigate } from "react-router-dom";
 import { wsUrl } from "./api";
 
-export interface ChatActivity { state: "running" | "waiting" | "idle"; title: string; outcome?: "done" | "failed" | "stopped" }
+export interface ChatActivity { state: "running" | "waiting" | "idle"; title: string; outcome?: "done" | "failed" | "stopped";
+  since?: number; ask?: string } // waiting: since when (this browser's clock, ms), and what the agent wants to do
 interface Activity { ready: boolean; chats: Record<number, ChatActivity> }
 
 /** What your chats are doing right now. An idle entry is one that ended while you were elsewhere. */
@@ -16,6 +17,8 @@ export const alertsPossible = () => typeof Notification !== "undefined" && windo
 export const alertsOn = () => alertsPossible() && Notification.permission === "granted" && localStorage.getItem(ON) === "1";
 export const setAlerts = (on: boolean) => (on ? localStorage.setItem(ON, "1") : localStorage.removeItem(ON));
 
+// The server says when an approval was asked by its own clock; keep it by this one.
+const local = (c: any): ChatActivity => (c.since ? { ...c, since: Date.now() - (c.now - c.since) * 1000 } : c);
 const looking = (id: number) => document.visibilityState === "visible" && document.hasFocus() && location.pathname === `/chat/${id}`;
 
 function alertFor(id: number, title: string, body: string, open: () => void) {
@@ -57,7 +60,7 @@ export function useActivityFeed(enabled: boolean): Activity {
       if (ev.type === "activity") {
         setFeed((f) => ({
           ready: true,
-          chats: { ...Object.fromEntries(Object.entries(f.chats).filter(([, c]) => c.state === "idle")), ...Object.fromEntries(ev.chats.map((c: any) => [c.id, c])) },
+          chats: { ...Object.fromEntries(Object.entries(f.chats).filter(([, c]) => c.state === "idle")), ...Object.fromEntries(ev.chats.map((c: any) => [c.id, local(c)])) },
         }));
         return;
       }
@@ -65,7 +68,7 @@ export function useActivityFeed(enabled: boolean): Activity {
       const here = looking(ev.id);
       setFeed((f) => {
         const { [ev.id]: _, ...rest } = f.chats;
-        return { ...f, chats: ev.state === "idle" && (here || ev.outcome === "stopped") ? rest : { ...rest, [ev.id]: ev } };
+        return { ...f, chats: ev.state === "idle" && (here || ev.outcome === "stopped") ? rest : { ...rest, [ev.id]: local(ev) } };
       });
       if (here) localStorage.setItem(SEEN, `${ev.id}:${Date.now()}`);
       else {

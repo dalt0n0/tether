@@ -94,15 +94,16 @@ def transcript(messages: list[dict], tools_meta: dict | None = None, result_char
             elif t == "tool_use":
                 inp = b.get("input") or {}
                 if b.get("name") == "remote_powershell":
+                    why = str(inp.get("purpose", "")) + (f"; to undo: {str(inp['undo'])[:400]}" if inp.get("undo") else "")
                     where = ", ".join(inp["hosts"]) if isinstance(inp.get("hosts"), list) else inp.get("host") or "attached server"
                     ran = (tools_meta.get(b.get("id")) or {}).get("command")
                     if (tools_meta.get(b.get("id")) or {}).get("skipped"):
                         out.append(f"AGENT PROPOSED on {where}, but it was not run:\n{inp.get('command', '')}")
                     elif ran:
-                        out.append(f"AGENT PROPOSED on {where} ({inp.get('purpose', '')}):\n{inp.get('command', '')}\n"
+                        out.append(f"AGENT PROPOSED on {where} ({why}):\n{inp.get('command', '')}\n"
                                    f"THE ENGINEER EDITED IT AND RAN:\n{ran}")
                     else:
-                        out.append(f"AGENT RAN on {where} ({inp.get('purpose', '')}):\n{inp.get('command', '')}")
+                        out.append(f"AGENT RAN on {where} ({why}):\n{inp.get('command', '')}")
                 else:
                     out.append(f"AGENT CALLED {b.get('name')}: {json.dumps(inp)[:600]}")
             elif t == "tool_result" and b.get("tool_use_id") in hidden:

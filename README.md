@@ -26,8 +26,8 @@ proxy; a complete Traefik guide is below.
 The screenshots use sample data: a demo instance with made-up servers and a local model.
 
 **Chat.** Each step the agent takes is a point on one line: circles are read-only commands, squares are
-changes, and an amber switch is a change waiting for you. Approving, editing or denying it happens in the panel
-that takes the place of the message box.
+changes, and an amber switch is a change waiting for you. Its card, at that point on the line, shows what would
+change, how to undo it and the exact command. **Needs you** in the sidebar lists every chat waiting for a decision.
 
 **Charts and tables in the answer.** The agent can draw a chart or table when numbers are easier to compare that way.
 
@@ -49,9 +49,9 @@ that takes the place of the message box.
 
 ![Admin > Model providers with a shared Ollama connection](docs/screenshots/admin-providers.png)
 
-**On a phone.** The same chat at phone width: the menu and chat list sit behind the top bar.
+**On a phone.** The same chat at phone width: the sidebar, with your chats, sits behind the menu button.
 
-<img src="docs/screenshots/chat-phone.png" alt="The chat at phone width, with the approval panel" width="320">
+<img src="docs/screenshots/chat-phone.png" alt="The chat at phone width, with an approval card" width="320">
 
 ## How remote sessions work
 
@@ -85,7 +85,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Several servers per chat** | Attach up to 20 servers to one chat. The agent runs a check on all of them at once and shows the result for each; a change on several servers needs one approval. See [Several servers in one chat](#several-servers-in-one-chat). |
 | **Preview** | The **Preview** button on an approval card runs the command with `-WhatIf` first and shows what it would change, without changing anything. See [Preview](#preview-before-you-approve). |
 | **Tickets** | Paste the ticket into a chat and the agent reads it as background. **Write ticket note** turns the chat into an internal note for your PSA: findings, actions with times, rollback, follow-up. |
-| **Export** | **Export** opens a clean print layout of the chat (ticket, note, every command and its output); save it as a PDF from the browser's print dialog. |
+| **Export** | **More > Export as PDF** opens a clean print layout of the chat (ticket, note, every command and its output); save it as a PDF from the browser's print dialog. |
 | **Working alongside the agent** | Send messages while it works, stop one command without ending the task, and follow its plan and your other chats at a glance. See [Working alongside the agent](#working-alongside-the-agent). |
 | **Long chats** | When a chat fills most of the model's context, Tether has the model summarise the older part and works from that summary. `/compact` does it on request. You still see the whole chat. |
 | **Attachments** | Attach images, PDFs, Word, Excel, PowerPoint and text files (logs, scripts, CSV, `.reg` exports) with the paperclip, by pasting a screenshot, or by dropping them on the message box. See [Attaching files](#attaching-files). |
@@ -93,7 +93,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Tether Auto** | An admin pairs a fast model with a strong one. **Tether Auto** (Tether's own switch, separate from a provider's `auto` model such as Hatz's) starts quick questions on the fast model and diagnosis or change work on the strong one, hands over to the strong model when a command fails or is denied and before any change, and falls back to the other model if one errors. |
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
-| **Approval cards** | Show the command, why it was flagged and the agent's stated purpose. Buttons: approve, edit then run, preview with `-WhatIf`, deny with a note to the agent, or allow every command on that server (or those servers) for the rest of the chat. |
+| **Approval cards** | Show what the change is for, its values now and after, how to undo it, the exact command and why it was flagged. The description comes from the agent; the command is what runs. Buttons: approve, preview with `-WhatIf`, edit then run, or deny with a note to the agent. The **⋯** menu can allow every command on that server (or those servers) for the rest of the chat. |
 | **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Only servers with a live session are shown; nothing about them is kept for reuse. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
@@ -466,19 +466,21 @@ its work, and the chat and the audit log say so.
 **Plan.** For work of several steps the agent shows a checklist and ticks it off. It comes from the model, so treat it as
 a progress note: the commands and their results in the chat are the record. Smaller models may keep it less carefully.
 
-**Alerts.** The chat list, the sidebar and the browser tab show which chats are working or need an approval. Desktop
-alerts are off until you turn them on under **Settings > Account**, per browser. They need HTTPS and an open Tether tab,
+**Your chats.** The sidebar is on every page. **Needs you** comes first, longest wait at the top, with what the agent wants
+to do. Then come chats that are working, and the rest by day.
+
+**Alerts.** The browser tab also shows when an approval is waiting. Desktop alerts are off until you turn them on under **Settings > Account**, per browser. They need HTTPS and an open Tether tab,
 and show only the chat's name.
 
 ## Several servers in one chat
 
-Pick servers in the **Servers** menu at the top of a chat, or type `/connect <server>` to add one (`/detach
+Pick servers when you start a chat or in the server menu under its title, or type `/connect <server>` to add one (`/detach
 <server>` removes it). The first one is the default: commands go there unless the agent names others.
 
 - A **check** (read-only) runs on every server the agent names at once. The result shows each server's output
   under its name, and the audit log gets a row per server.
 - A **change** on several servers shows one approval card listing them all. Approving runs it on each;
-  *Allow every command on these servers* covers each of them for the rest of the chat.
+  *Allow every command in this chat*, in the card's **⋯** menu, covers each of them for the rest of the chat.
 - A server that isn't attached, or whose session has ended, stops the whole command: nothing runs anywhere.
 
 ## Token use

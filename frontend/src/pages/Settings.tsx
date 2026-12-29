@@ -15,7 +15,7 @@ function TwoFactor() {
   if (!me) return null;
   return (
     <div className="card">
-      <h3>Two-factor sign-in {me.mfa_enabled ? <span className="pill green">on</span> : <span className="pill warn">off</span>}</h3>
+      <h3>Two-factor sign-in {me.mfa_enabled ? <span className="pill green">on</span> : <span className="pill">off</span>}</h3>
       {!me.mfa_enabled && !setup && <>
         <div className="small">Ask for a code from an authenticator app at every sign-in. Strongly recommended, since this app can run commands on your servers.</div>
         <button className="btn primary" onClick={() => setSetup(true)}>Set up</button>

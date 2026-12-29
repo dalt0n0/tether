@@ -4,7 +4,7 @@ import type { FileRef } from "./components/Attachments";
 import type { Approval, PreviewState, ToolItem } from "./components/ToolCard";
 
 export type Item =
-  | { kind: "user"; text: string; files?: FileRef[] }
+  | { kind: "user"; text: string; files?: FileRef[]; at?: number }
   | { kind: "assistant"; text: string; live?: boolean }
   | { kind: "notice"; text: string; error?: boolean }
   | ToolItem;
@@ -32,9 +32,9 @@ export function itemsFromMessages(messages: any[], summaryAt = 0, notices: { tex
       let files: FileRef[] = [];
       for (const b of m.content as any[]) {
         if (b.type === "attachment") files.push(b);
-        else if (b.type === "text" && b.text) { items.push({ kind: "user", text: b.text, files }); files = []; }
+        else if (b.type === "text" && b.text) { items.push({ kind: "user", text: b.text, files, at: b.at ?? m.created_at }); files = []; }
       }
-      if (files.length) items.push({ kind: "user", text: "", files });
+      if (files.length) items.push({ kind: "user", text: "", files, at: m.created_at });
     }
     for (const b of m.content as any[]) {
       if (m.role === "user" && (b.type === "text" || b.type === "attachment")) continue;
@@ -132,7 +132,7 @@ export function useChat(cid: number | null, on: (ev: any) => void) {
         settle(id, (m) => m.nonce !== ev.nonce);
         break;
       case "user_message":
-        setItems((its) => [...withoutLive(its), { kind: "user", text: ev.text, files: ev.files }]);
+        setItems((its) => [...withoutLive(its), { kind: "user", text: ev.text, files: ev.files, at: ev.at }]);
         break;
       case "queue":
         setQueue(ev.queue);
