@@ -297,7 +297,7 @@ A 2px vertical line in a 48px gutter, wire grey by default, teal where lit. Node
 Each tool step carries an uppercase actor line (tool and target), a clickable mono command row with a chevron, and mono metadata; expanded, it shows purpose, code and output (output in red text on error).
 
 ### Decision panel (signature)
-A pending approval replaces the composer and owns the bottom of the chat: 1px amber top rule over amber wash (red rule and red wash when the command is protected). It states "Waiting for your approval", the tool and target, a risk pill, the purpose, the exact command in a ground code block, why it was flagged, then Approve and run (amber), Edit first, Allow every command, and a note field with Deny (danger). A hint says the message box returns once decided.
+A pending approval sits directly above the composer, which stays usable (a message never approves): 1px amber top rule over amber wash (red rule and red wash when the command is protected). It states "Waiting for your approval", the tool and target, a risk pill, the purpose, the exact command in a ground code block, why it was flagged, then Approve and run (amber), Edit first, Allow every command, and a note field with Deny (danger). The plan above it folds to one line while a decision is pending; messages waiting for the agent are listed between the plan and the panel.
 
 ### Navigation
 The rail is darker than ground. Nav links are 32px rows, Ink 2 with Ink 3 icons; hover and active take a sheet fill, and the active icon turns teal. Live sessions are short teal line segments (16px, 2px) ending in an 8px terminal dot that pulses while the session is busy, with a mono idle countdown or "busy". Tabs are 44px with a 2px teal underline on the active tab.
@@ -313,7 +313,7 @@ Modals, menus and the command palette sit on overlay with a rule-2 border, 4px c
 ### Do:
 - **Do** draw every transcript step as a node on the 2px bus, using the shape that names what it did: circle read, square change, diamond outside tool, filled dot person, small dot agent prose.
 - **Do** light the bus teal (#4fb8a0) from the top to the first open switch or the running step, and leave the rest wire (#5d6b76).
-- **Do** put a pending approval in the decision panel in place of the composer, with an amber (#e0a23a) top rule and the amber Approve button.
+- **Do** put a pending approval in the decision panel directly above the composer, with an amber (#e0a23a) top rule and the amber Approve button.
 - **Do** use the porcelain-ink primary button (#e6edf1 on #0d1114) for ordinary affirmative actions.
 - **Do** separate plies with 1px rules and keep every corner at 4px.
 - **Do** set commands, output, durations and IDs in JetBrains Mono; everything else in Public Sans.
