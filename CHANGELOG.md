@@ -6,6 +6,8 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
 ### Added
 
 - **Send messages while the agent works.** The message box stays open during commands and approvals. A message sent
@@ -100,6 +102,21 @@ what each kind of version bump means.
 ### Dependencies
 
 - Added `pypdfium2` to render scanned PDF pages. It ships its own PDFium build; no system packages are needed.
+
+### Upgrading from 1.1.x
+
+No breaking changes, and no settings you have to change. Back up the data volume, then update as described in the
+README's "Versions and upgrades". New tables and columns are added on first start. The image now installs `pypdfium2`,
+so rebuild it (`deploy/install.sh` does).
+
+Worth knowing before you upgrade:
+
+- Tether now asks GitHub twice a day whether a newer release is out. An admin can turn that off under
+  **Admin > Updates**.
+- `DEFAULT_MODEL` no longer falls back to `sonnet`. If you relied on that, pick a default under
+  **Admin > Agent settings**.
+- Long chats are now compacted, and the model gets at most 20,000 characters of one command's output. Both limits can
+  be changed under **Admin > Agent settings**.
 
 ## [1.1.0] - 2026-12-16
 
@@ -211,6 +228,7 @@ This release includes three internal security reviews. Their main results are be
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
   renamed.
 
-[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/dalt0n0/tether/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dalt0n0/tether/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dalt0n0/tether/releases/tag/v1.0.0
