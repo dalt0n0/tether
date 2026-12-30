@@ -6,6 +6,20 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
+### Added
+
+- **Set the timeout per session**, when you create the connect command or while the session is open. The default and the
+  hard limit are now under **Admin > Agent settings** instead of only in `.env`.
+- **Persistent sessions**: no time limits, and they reconnect by themselves after a network drop or a Tether restart. They
+  still live in one PowerShell window and install nothing. Off until an admin allows them. See
+  [Timeouts and persistent sessions](README.md#timeouts-and-persistent-sessions).
+
+### Fixed
+
+- A command kept running to its end on the server when the connection dropped. It is now stopped.
+
 ## [1.3.0] - 2026-12-30
 
 ### Security
@@ -285,7 +299,8 @@ This release includes three internal security reviews. Their main results are be
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
   renamed.
 
-[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/dalt0n0/tether/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/dalt0n0/tether/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/dalt0n0/tether/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/dalt0n0/tether/compare/v1.1.0...v1.2.0

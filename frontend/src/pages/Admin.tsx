@@ -65,11 +65,11 @@ function AllSessions() {
           <tbody>
             {rows.map((s) => (
               <tr key={s.host_id}>
-                <td><span className={"status-dot " + (s.busy ? "busy" : "on")} /> <b>{s.name}</b><div className="muted small">{s.info?.OS}</div></td>
+                <td><span className={"status-dot " + (s.waiting ? "" : s.busy ? "busy" : "on")} /> <b>{s.name}</b><div className="muted small">{s.info?.OS}</div></td>
                 <td>{s.owner}</td>
                 <td className="small">{s.peer}<div className="muted small">{s.info?.User}</div></td>
-                <td className="small">{fmtDur(now + skew - s.connected_at)} ago</td>
-                <td className="small">{s.busy ? "running" : fmtDur(s.idle_closes_at - now - skew)}</td>
+                <td className="small">{s.waiting ? "" : `${fmtDur(now + skew - s.connected_at)} ago`}</td>
+                <td className="small">{s.waiting ? "Reconnecting" : s.busy ? "running" : s.idle_closes_at ? fmtDur(s.idle_closes_at - now - skew) : "Stays open"}</td>
                 <td><button className="btn ghost small danger-text" onClick={async () => {
                   if (!confirm(`End ${s.owner}'s session on ${s.name}? Their PowerShell window disconnects.`)) return;
                   await api(`/api/hosts/${s.host_id}/disconnect`, { method: "POST" });
@@ -248,6 +248,8 @@ function AgentSettings() {
       system_prompt_extra: s.system_prompt_extra, always_confirm: patterns.split("\n").map((p) => p.trim()).filter(Boolean),
       auto_models: s.auto_models?.fast && s.auto_models?.strong ? s.auto_models : null, compact_at: Number(s.compact_at),
       compact_tokens: Math.round(Number(s.compact_tokens)), output_chars: Math.round(Number(s.output_chars)),
+      session_idle_minutes: Math.round(Number(s.session_idle_minutes)), session_max_hours: Math.round(Number(s.session_max_hours)),
+      allow_persistent_sessions: !!s.allow_persistent_sessions,
     } }).catch((e) => { setMsg(""); alert(e.message); return null; });
     if (!r) return;
     setS(r);
@@ -315,6 +317,18 @@ function AgentSettings() {
         <p className="muted small">Longer output reaches the model as its start and end; people can open all of it in the chat.</p>
         <p className="muted small">The summary keeps the request, findings, changes made and open questions; the full chat stays visible to
           people. Anyone can also type /compact in a chat.</p>
+      </div>
+      <div className="card">
+        <h3>Server sessions</h3>
+        <div className="grid2">
+          <label>Close after this many minutes without commands, unless the engineer picks another time<input type="number" min={5} max={10080} value={s.session_idle_minutes}
+            onChange={(e) => setS({ ...s, session_idle_minutes: e.target.value })} /></label>
+          <label>Close after this many hours no matter what (also the longest timeout an engineer can pick)<input type="number" min={1} max={168} value={s.session_max_hours}
+            onChange={(e) => setS({ ...s, session_max_hours: e.target.value })} /></label>
+        </div>
+        <label className="check"><input type="checkbox" checked={!!s.allow_persistent_sessions} onChange={(e) => setS({ ...s, allow_persistent_sessions: e.target.checked })} /> Allow sessions that stay open until someone ends them</label>
+        <p className="muted small">These have neither limit and reconnect by themselves after a network drop or a Tether update. Until one is ended, Tether can
+          run commands on that server, usually as an administrator. Turning this off puts open ones back on the limits above.</p>
       </div>
       <div className="card">
         <h3>Safety</h3>

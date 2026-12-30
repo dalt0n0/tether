@@ -59,7 +59,7 @@ class FakeSession(R.AgentSession):
         except asyncio.CancelledError:
             self.deliver({"id": msg["id"], "output": "half", "error_count": 0, "duration_ms": 5, "cancelled": True})
 
-    async def close(self, reason):
+    async def close(self, reason, again=False):
         self.closed.set()
 
 

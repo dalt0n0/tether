@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, web, workflows
 from .agent import DEFAULTS, MODES, cfg, conv_host_ids, record_usage, runners, stored_messages, watchers
 from .mcp_manager import mcp
-from .remote import AgentSession, enrollment, remote, upsert_host
+from .remote import MIN_IDLE, RESUME_DAYS, AgentSession, check_idle, enrollment, limits, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
                        ensure_admin, has_role, hash_password, new_totp_secret, require_role, require_user,
                        temp_password, totp_uri, verify_password, verify_totp, ws_user, ws_user_for_token)
@@ -445,6 +445,8 @@ async def _end_activity(uid: int, reason: str) -> None:
     for hid, s in list(remote.sessions.items()):
         if s.host.get("owner_id") == uid:
             await remote.disconnect(hid, reason)
+    for w in remote.waiting(uid):
+        remote.forget(w["host_id"])
 
 
 class UserIn(BaseModel):
@@ -604,8 +606,14 @@ def _check_setting(k: str, v: Any) -> Any:
         if not isinstance(v, bool):
             raise HTTPException(400, "update_check must be true or false")
         return v
-    if k in ("compact_tokens", "output_chars"):
-        low, high = {"compact_tokens": (20_000, 2_000_000), "output_chars": (4_000, 60_000)}[k]
+    if k == "allow_persistent_sessions":
+        if not isinstance(v, bool):
+            raise HTTPException(400, "allow_persistent_sessions must be true or false")
+        return v
+    ranges = {"compact_tokens": (20_000, 2_000_000), "output_chars": (4_000, 60_000),
+              "session_idle_minutes": (MIN_IDLE, 10_080), "session_max_hours": (1, 168)}
+    if k in ranges:
+        low, high = ranges[k]
         if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
             raise HTTPException(400, f"{k} must be a whole number between {low:,} and {high:,}")
         return v
@@ -945,10 +953,42 @@ async def disconnect_host(hid: int, user=Operator):
     h = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
     if not h or (h["owner_id"] != user["id"] and not has_role(user, "admin")):
         raise HTTPException(404)
+    waiting = hid not in remote.sessions and remote.returning(hid)
     await remote.disconnect(hid, f"ended by {user['username']}")
     if h["owner_id"] != user["id"]:
         _audit_admin(user, f"ended the session on {h['name']}")
+    elif waiting:  # an open session logs its own end
+        _audit_session(user["username"], h["name"], "session ended", "disconnect", "ended while it was reconnecting")
     return {"ok": True}
+
+
+class LimitIn(BaseModel):
+    idle_minutes: int  # 0: stay open until someone ends it
+
+
+def _check_idle(minutes: int) -> int:
+    try:
+        return check_idle(minutes)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/hosts/{hid}/session-limit")
+async def set_session_limit(hid: int, body: LimitIn, user=Operator):
+    h = _own_host(hid, user)
+    minutes = _check_idle(body.idle_minutes)
+    try:
+        await remote.set_idle(hid, minutes)
+    except Exception:  # not open, or its connection broke just now
+        raise HTTPException(409, "This server has no open session right now")
+    _audit_session(user["username"], h["name"],
+                   f"session timeout: {f'{minutes} minutes' if minutes else 'none, stays open until ended'}", "connect")
+    return {"ok": True}
+
+
+def _audit_session(username: str, host: str, what: str, decision: str, detail: str = "", ms: int = 0) -> None:
+    db.ex("INSERT INTO audit(ts,username,host,tool,command,risk,decision,ok,duration_ms,output) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          (db.now(), username, host, "session", what, None, decision, 1, ms, detail))
 
 
 @app.get("/api/sessions")
@@ -956,15 +996,28 @@ def sessions(user=User):
     return [s for s in remote.status() if s["owner_id"] == user["id"]]
 
 
+@app.get("/api/sessions/waiting")
+def waiting_sessions(user=User):
+    """Persistent sessions that lost their connection and reconnect by themselves."""
+    return remote.waiting(user["id"])
+
+
+@app.get("/api/session-limits")
+def session_limits(user=User):
+    return limits()
+
+
 @app.get("/api/admin/sessions")
 def all_sessions(user=Admin):
     names = {u["id"]: u["username"] for u in db.q("SELECT id, username FROM users")}
-    return [{**s, "owner": names.get(s["owner_id"], s["started_by"])} for s in remote.status()]
+    return [{**s, "owner": names.get(s["owner_id"], s["started_by"])}
+            for s in [*remote.status(), *({**w, "waiting": True} for w in remote.waiting())]]
 
 
 # ----------------------------------------------------------- connect-back sessions ----
 class JoinIn(BaseModel):
     label: str = ""
+    idle_minutes: int | None = None  # None: the default; 0: stay open until someone ends it
 
 
 @app.post("/api/join-codes")
@@ -974,10 +1027,12 @@ def new_join_code(body: JoinIn, user=Operator):
         raise HTTPException(400, "Set PUBLIC_URL to this server's https:// address (the port-forwarded name) first.")
     if not _SAFE_SERVER.match(base):
         raise HTTPException(400, "This server's public address has unexpected characters. Set PUBLIC_URL.")
-    code, exp = enrollment.new_code(user["username"], body.label[:80], user["id"])
+    lim = limits()
+    idle = lim["idle_minutes"] if body.idle_minutes is None else _check_idle(body.idle_minutes)
+    code, exp = enrollment.new_code(user["username"], body.label[:80], user["id"], idle)
     url = f"{base}/c/{code}"
     return {"code": code, "expires_at": exp, "url": url, "command": connect_command(url),
-            "idle_minutes": settings.remote_idle_minutes, "max_hours": settings.session_max_hours}
+            "idle_minutes": idle, "max_hours": lim["max_hours"]}
 
 
 _CONNECT_TEMPLATE = (Path(__file__).parent / "connect.ps1").read_text(encoding="utf-8")
@@ -1019,7 +1074,7 @@ def connect_script(code: str, request: Request):
         return PlainTextResponse("This connect code is invalid, expired or already used. Create a new one in Tether.", 404)
     script = (_CONNECT_TEMPLATE.replace("__SERVER__", mcp_oauth.public_url())
               .replace("__TOKEN__", token)
-              .replace("__IDLE__", str(settings.remote_idle_minutes))
+              .replace("__RESUME_DAYS__", str(RESUME_DAYS))
               .replace("$__REQUIRE_ELEVATION__", "$true" if settings.require_elevation else "$false"))
     return PlainTextResponse(script, headers={"Cache-Control": "no-store"})
 
@@ -1036,12 +1091,18 @@ async def ws_agent(ws: WebSocket):
     except Exception:
         await ws.close(code=4400)
         return
-    grant = enrollment.redeem_token(str(hello.get("token", ""))) if hello.get("type") == "hello" else None
+    raw_info = hello.get("info") if isinstance(hello.get("info"), dict) else {}
+    back = bool(hello.get("resume"))  # a persistent session returning after a lost connection
+    grant = None
+    if hello.get("type") == "hello":
+        grant = remote.resume(str(hello["resume"]), raw_info) if back else enrollment.redeem_token(str(hello.get("token", "")))
     if not grant:
-        await ws.send_text(json.dumps({"type": "bye", "reason": "invalid or expired token"}))
+        await ws.send_text(json.dumps({"type": "bye", "reason": "this session was ended in Tether" if back
+                                       else "invalid or expired token"}))
         await ws.close(code=4401)
         return
-    raw_info = hello.get("info") if isinstance(hello.get("info"), dict) else {}
+    if grant.idle_minutes == 0 and not limits()["persistent"]:
+        grant.idle_minutes = None  # turned off since the command was made
     info = {str(k)[:64]: (str(v)[:300] if not isinstance(v, bool) else v) for k, v in list(raw_info.items())[:40]}
     info["ConnectedFrom"] = peer
     host = upsert_host(info, grant.owner_id)
@@ -1049,16 +1110,16 @@ async def ws_agent(ws: WebSocket):
             "SELECT id FROM hosts WHERE name=? AND owner_id IS ?", (grant.label, grant.owner_id)):
         db.ex("UPDATE hosts SET name=? WHERE id=?", (grant.label, host["id"]))
         host = db.one("SELECT * FROM hosts WHERE id=?", (host["id"],))
-    session = AgentSession(host, ws, info, grant.created_by, peer)
-    await remote.register(session)
-    db.ex("INSERT INTO audit(ts,username,host,tool,command,risk,decision,ok,duration_ms,output) VALUES(?,?,?,?,?,?,?,?,?,?)",
-          (db.now(), grant.created_by, host["name"], "session", "session started", None, "connect", 1, 0,
-           f"from {peer}; {info.get('User')}; elevated={info.get('Elevated')}"))
-    await ws.send_text(json.dumps({"type": "welcome", "name": host["name"], "host_id": host["id"],
-                                   "idle_timeout_minutes": settings.remote_idle_minutes,
-                                   "max_hours": settings.session_max_hours}))
-    reason = "window closed or connection lost"
+    session = AgentSession(host, ws, info, grant.created_by, peer, grant.idle_minutes, grant.started_at)
+    key = await remote.register(session, resumed=back)
+    _audit_session(grant.created_by, host["name"], "session reconnected" if back else "session started", "connect",
+                   f"from {peer}; {info.get('User')}; elevated={info.get('Elevated')}"
+                   + ("; stays open until ended" if session.persistent else ""))
+    reason, ended = "window closed or connection lost", False
     try:
+        welcome = {"type": "welcome", "name": host["name"], "host_id": host["id"],
+                   "idle_timeout_minutes": session.idle_minutes, "max_hours": limits()["max_hours"]}
+        await ws.send_text(json.dumps({**welcome, "resume": key} if key else welcome))
         while True:
             msg = json.loads(await ws.receive_text())
             if not isinstance(msg, dict):
@@ -1066,17 +1127,24 @@ async def ws_agent(ws: WebSocket):
             if msg.get("type") == "result":
                 session.deliver(msg)
             elif msg.get("type") == "bye":
-                reason = str(msg.get("reason", "ended on the server"))[:200]
+                reason, ended = str(msg.get("reason", "ended on the server"))[:200], True
                 break
-    except (WebSocketDisconnect, RuntimeError, json.JSONDecodeError, KeyError):  # KeyError: a binary frame
+    except WebSocketDisconnect as e:
+        ended = e.code == 1000  # the script closes properly on Ctrl+C; a lost connection has another code
+    except (RuntimeError, json.JSONDecodeError, KeyError):  # KeyError: a binary frame
         pass
     finally:
+        if not session.closed.is_set():  # else Tether closed it, and has dealt with the resume key
+            if ended:
+                remote.forget(host["id"])
+            elif session.persistent:
+                db.ex("UPDATE resume_keys SET last_seen=? WHERE host_id=?", (db.now(), host["id"]))
         session.closed.set()
+        again = session.persistent and remote.returning(host["id"]) and remote.sessions.get(host["id"]) in (None, session)
         remote.unregister(session)
         db.ex("UPDATE hosts SET last_seen=? WHERE id=?", (db.now(), host["id"]))
-        db.ex("INSERT INTO audit(ts,username,host,tool,command,risk,decision,ok,duration_ms,output) VALUES(?,?,?,?,?,?,?,?,?,?)",
-              (db.now(), grant.created_by, host["name"], "session", "session ended", None, "disconnect", 1,
-               int((time.time() - session.connected_at) * 1000), reason))
+        _audit_session(grant.created_by, host["name"], "session lost its connection" if again else "session ended", "disconnect",
+                       "reconnects by itself" if again else reason, int((time.time() - session.connected_at) * 1000))
 
 
 # ------------------------------------------------------------------------- MCP ----

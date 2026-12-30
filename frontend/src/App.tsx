@@ -46,7 +46,7 @@ function LiveSessions() {
         <NavLink key={s.host_id} to={`/console/${s.host_id}`} className="live-seg" title={`${s.name}: open console`}>
           <span className={"seg-line" + (s.busy ? " busy" : "")} />
           <span className="nowrap" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{s.name}</span>
-          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? left(s.idle_closes_at - now - skew) : ""}</span>
+          <span className="t">{s.busy ? "busy" : s.idle_closes_at ? left(s.idle_closes_at - now - skew) : "no limit"}</span>
         </NavLink>
       ))}
     </div>

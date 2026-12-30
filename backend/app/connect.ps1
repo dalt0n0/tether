@@ -1,11 +1,11 @@
 # Tether remote session. Served by Tether with a single-use token filled in.
 # Lets the Tether instance below run PowerShell in THIS window's session only:
 #   - commands and results are shown here and logged to %ProgramData%\Tether\sessions
-#   - ends after __IDLE__ minutes without commands, when this window closes, or on Ctrl+C
+#   - ends when this window closes, on Ctrl+C, or after the timeout picked in Tether (shown once connected)
 & {
     $Server = '__SERVER__'
     $Token = '__TOKEN__'
-    $IdleMinutes = __IDLE__
+    $ResumeDays = __RESUME_DAYS__
     $RequireElevation = $__REQUIRE_ELEVATION__
     $MaxOutput = 200000
 
@@ -87,11 +87,11 @@ try {
 '@
 
     # ---- websocket ---------------------------------------------------------------------
-    $ws = New-Object System.Net.WebSockets.ClientWebSocket
-    $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+    $ws = $null
+    $limits = @{ idle = 30; resume = $null; since = Get-Date; warned = $false }
     $none = [Threading.CancellationToken]::None
     $wsUri = [Uri](($Server -replace '^http', 'ws') + '/ws/agent')
-    $buf = New-Object byte[] 65536
+    $buf = $null
     $ms = New-Object IO.MemoryStream
     $script:recv = $null
     $queue = New-Object System.Collections.Queue
@@ -108,6 +108,8 @@ try {
     function Read-Message {
         # Returns a parsed message if a complete one has arrived, else $null. Never blocks.
         if (-not $script:recv.IsCompleted) { return $null }
+        # Reading .Result of a failed task gives $null here, not an error, so look first.
+        if ($script:recv.IsFaulted -or $script:recv.IsCanceled) { throw 'the connection was lost' }
         $r = $script:recv.Result
         if ($r.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { throw 'The Tether server closed the session.' }
         $ms.Write($buf, 0, $r.Count)
@@ -129,9 +131,14 @@ try {
         $cancelled = $false; $timedOut = $false
         $timeout = if ($msg.timeout) { [int]$msg.timeout } else { 300 }
         while (-not $h.IsCompleted) {
-            $m = Read-Message
+            try { $m = Read-Message } catch {
+                try { $ps.Stop() } catch { }
+                $ps.Dispose(); Write-Log 'stopped: the connection was lost while it ran'
+                throw
+            }
             if ($m) {
                 if ($m.type -eq 'cancel' -and $m.id -eq $msg.id) { $cancelled = $true }
+                elseif ($m.type -eq 'limits') { Set-Limits $m }  # it may carry a new resume key
                 else { $queue.Enqueue($m) }
             }
             if (-not $cancelled -and $sw.Elapsed.TotalSeconds -gt $timeout) { $timedOut = $true }
@@ -156,62 +163,114 @@ try {
                      duration_ms = [int]$sw.Elapsed.TotalMilliseconds; timed_out = $timedOut; cancelled = $cancelled }
     }
 
-    $endReason = 'ended'
+    function Set-Limits($m) {
+        $limits.idle = [int]$m.idle_timeout_minutes; $limits.resume = $m.resume
+        $limits.since = Get-Date; $limits.warned = $false
+        if ($limits.resume) {
+            Write-Line '  This session stays open until you end it here (close this window or press Ctrl+C) or it is ended in Tether.' Yellow
+            Write-Line '  If the connection drops, it reconnects by itself. Selecting text in this window pauses it.' Yellow
+        } else {
+            Write-Line "  The session ends after $($limits.idle) min idle, when you close this window, or with Ctrl+C." Yellow
+        }
+        Write-Log ('timeout: ' + $(if ($limits.resume) { 'none, stays open until ended' } else { "$($limits.idle) min idle" }))
+    }
+    function Wait-Task($task, $seconds, $what) {
+        # Short waits, so Ctrl+C works meanwhile.
+        $until = (Get-Date).AddSeconds($seconds)
+        while (-not $task.IsCompleted) {
+            if ((Get-Date) -gt $until) { throw $what }
+            Start-Sleep -Milliseconds 100
+        }
+        $task.Wait()
+    }
+
+    # A session with a resume key (it lives in this window's memory only) reconnects after a lost connection.
+    $endReason = 'window closed or Ctrl+C'
+    $lostAt = $null; $pause = 2
     try {
-        Write-Line "Connecting to $Server ..." DarkGray
-        $ws.ConnectAsync($wsUri, $none).Wait()
-        Start-Receive
-        Send-Json @{ type = 'hello'; token = $Token; info = $info }
+        while ($true) {
+            $final = $false; $welcome = $null
+            try {
+                if (-not $lostAt) { Write-Line "Connecting to $Server ..." DarkGray }
+                $ws = New-Object System.Net.WebSockets.ClientWebSocket
+                $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+                $buf = New-Object byte[] 65536
+                $ms.SetLength(0); $queue.Clear()
+                Wait-Task ($ws.ConnectAsync($wsUri, $none)) 30 'No answer from the Tether server.'
+                Start-Receive
+                if ($limits.resume) { Send-Json @{ type = 'hello'; resume = $limits.resume; info = $info } }
+                else { Send-Json @{ type = 'hello'; token = $Token; info = $info } }
 
-        $deadline = (Get-Date).AddSeconds(20); $welcome = $null
-        while (-not $welcome -and (Get-Date) -lt $deadline) {
-            $m = Read-Message
-            if ($m -and $m.type -eq 'welcome') { $welcome = $m }
-            elseif ($m -and $m.type -eq 'bye') { throw "Rejected: $($m.reason)" }
-            else { Start-Sleep -Milliseconds 100 }
-        }
-        if (-not $welcome) { throw 'No answer from the Tether server.' }
-        if ($welcome.idle_timeout_minutes) { $IdleMinutes = [int]$welcome.idle_timeout_minutes }
-
-        try { $Host.UI.RawUI.WindowTitle = "Tether session - $Server (Ctrl+C to end)" } catch { }
-        Write-Line ''
-        Write-Line "  Connected to Tether as '$($welcome.name)'." Green
-        Write-Line "  Commands sent from $Server run in this window with your rights." Yellow
-        Write-Line "  The session ends after $IdleMinutes min idle, when you close this window, or with Ctrl+C." Yellow
-        Write-Line "  Log: $logFile" DarkGray
-        Write-Line ''
-        Write-Log "connected to $Server as $($welcome.name)"
-
-        $lastActivity = Get-Date
-        $warned = $false
-        while ($ws.State -eq [Net.WebSockets.WebSocketState]::Open) {
-            $m = if ($queue.Count) { $queue.Dequeue() } else { Read-Message }
-            if ($m) {
-                switch ($m.type) {
-                    'exec' { Invoke-Remote $m; $lastActivity = Get-Date; $warned = $false }
-                    'bye' { $endReason = "closed by server: $($m.reason)"; break }
+                $deadline = (Get-Date).AddSeconds(20)
+                while (-not $welcome -and (Get-Date) -lt $deadline) {
+                    $m = Read-Message
+                    if ($m -and $m.type -eq 'welcome') { $welcome = $m }
+                    elseif ($m -and $m.type -eq 'bye') { $final = -not $m.again; throw "Rejected: $($m.reason)" }
+                    else { Start-Sleep -Milliseconds 100 }
                 }
-                if ($m.type -eq 'bye') { break }
-                continue
+                if (-not $welcome) { throw 'No answer from the Tether server.' }
+
+                if ($lostAt) {
+                    Write-Line ("  [{0:HH:mm:ss}] Connected again." -f (Get-Date)) Green
+                    Write-Log 'connected again'
+                    $lostAt = $null; $pause = 2; $endReason = 'window closed or Ctrl+C'
+                } else {
+                    try { $Host.UI.RawUI.WindowTitle = "Tether session - $Server (Ctrl+C to end)" } catch { }
+                    Write-Line ''
+                    Write-Line "  Connected to Tether as '$($welcome.name)'." Green
+                    Write-Line "  Commands sent from $Server run in this window with your rights." Yellow
+                    Write-Log "connected to $Server as $($welcome.name)"
+                    Set-Limits $welcome
+                    Write-Line "  Log: $logFile" DarkGray
+                    Write-Line ''
+                }
+
+                while ($ws.State -eq [Net.WebSockets.WebSocketState]::Open) {
+                    $m = if ($queue.Count) { $queue.Dequeue() } else { Read-Message }
+                    if ($m) {
+                        switch ($m.type) {
+                            'exec' { Invoke-Remote $m; $limits.since = Get-Date; $limits.warned = $false }
+                            'limits' { Set-Limits $m }
+                        }
+                        if ($m.type -eq 'bye') { $final = -not ($m.again -and $limits.resume); throw "closed by server: $($m.reason)" }
+                        continue
+                    }
+                    if ($limits.idle) {
+                        $idle = ((Get-Date) - $limits.since).TotalMinutes
+                        if (-not $limits.warned -and $limits.idle -gt 5 -and $idle -ge ($limits.idle - 5)) {
+                            Write-Line ("  No commands for {0:N0} min. The session closes in 5 min if nothing runs." -f $idle) Yellow
+                            $limits.warned = $true
+                        }
+                        if ($idle -ge $limits.idle) {
+                            try { Send-Json @{ type = 'bye'; reason = 'idle timeout' } } catch { }
+                            $final = $true; throw "idle for $($limits.idle) minutes"
+                        }
+                    }
+                    Start-Sleep -Milliseconds 150
+                }
+                throw 'the connection was lost'
+            } catch {
+                $endReason = $_.Exception.GetBaseException().Message
             }
-            $idle = ((Get-Date) - $lastActivity).TotalMinutes
-            if (-not $warned -and $idle -ge ($IdleMinutes - 5) -and $IdleMinutes -gt 5) {
-                Write-Line ("  No commands for {0:N0} min. The session closes in 5 min if nothing runs." -f $idle) Yellow; $warned = $true
+            if ($final -or -not $limits.resume) { Write-Line "  $endReason" $(if ($welcome) { 'Yellow' } else { 'Red' }); break }
+
+            if (-not $lostAt) {
+                $lostAt = Get-Date
+                Write-Line ("  [{0:HH:mm:ss}] Connection lost. Reconnecting; nothing to do here." -f $lostAt) Yellow
+                Write-Log "connection lost: $endReason"
+            } elseif (((Get-Date) - $lostAt).TotalDays -ge $ResumeDays) {
+                $endReason = "no connection for $ResumeDays days"; break
             }
-            if ($idle -ge $IdleMinutes) {
-                $endReason = "idle for $IdleMinutes minutes"
-                try { Send-Json @{ type = 'bye'; reason = 'idle timeout' } } catch { }
-                break
-            }
-            Start-Sleep -Milliseconds 150
+            try { $ws.Dispose() } catch { }
+            Start-Sleep -Milliseconds ($pause * 1000 + (Get-Random -Maximum 1000))
+            $pause = [Math]::Min($pause * 2, 60)
         }
-    } catch {
-        $endReason = $_.Exception.GetBaseException().Message
-        Write-Line "  $endReason" Red
     } finally {
         try { if ($ws.State -eq [Net.WebSockets.WebSocketState]::Open) {
                 $ws.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'bye', $none).Wait(2000) | Out-Null } } catch { }
-        $ws.Dispose(); $rs.Close(); $rs.Dispose()
+        if ($ws) { $ws.Dispose() }
+        $limits.resume = $null
+        $rs.Close(); $rs.Dispose()
         Write-Log "session ended: $endReason"
         try { $Host.UI.RawUI.WindowTitle = 'Windows PowerShell' } catch { }
         Write-Line "Tether session ended ($endReason). Nothing stays running on this computer." Green

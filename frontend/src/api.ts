@@ -58,15 +58,16 @@ export interface LiveSession {
   busy: boolean;
   started_by: string;
   peer: string;
-  idle_closes_at: number;
-  max_closes_at: number;
+  idle_minutes: number; // 0: stays open until ended, and the two below are null
+  idle_closes_at: number | null;
+  max_closes_at: number | null;
   now: number;
 }
 
 export const fmtDur = (s: number) => {
   s = Math.max(0, Math.round(s));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return h ? `${h}h ${m}m` : `${m}:${String(sec).padStart(2, "0")}`;
+  return h >= 48 ? `${Math.floor(h / 24)}d ${h % 24}h` : h ? `${h}h ${m}m` : `${m}:${String(sec).padStart(2, "0")}`;
 };
 export interface Model {
   name: string;

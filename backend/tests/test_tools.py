@@ -40,7 +40,7 @@ class FakeSession(R.AgentSession):
             ran.append(msg["command"])
             self.deliver({"id": msg["id"], "output": "ok", "error_count": 0, "exit_code": 0, "duration_ms": 5})
 
-    async def close(self, reason):
+    async def close(self, reason, again=False):
         self.closed.set()
 
 

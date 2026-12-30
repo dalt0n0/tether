@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS workflows (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT 'General', prompt TEXT NOT NULL, requires_host INTEGER NOT NULL DEFAULT 1,
   args_hint TEXT NOT NULL DEFAULT '', default_mode TEXT, builtin INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS resume_keys (
+  host_id INTEGER PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL, created_by TEXT NOT NULL,
+  started_at REAL NOT NULL, last_seen REAL NOT NULL);
 """
 
 _lock = threading.RLock()

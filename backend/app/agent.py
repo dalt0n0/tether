@@ -53,6 +53,9 @@ DEFAULTS = {
     "compact_tokens": 400_000,  # ...or once the model reads this many tokens per step, whichever comes first
     "output_chars": 20_000,  # the most the model gets of one tool result (its start and end)
     "update_check": True,  # ask GitHub twice a day whether there is a newer Tether release
+    "session_idle_minutes": settings.remote_idle_minutes,  # server sessions: see remote.limits
+    "session_max_hours": settings.session_max_hours,
+    "allow_persistent_sessions": False,
 }
 
 def _quiet() -> providers.Hooks:
@@ -644,7 +647,9 @@ class ConversationRunner:
                 f"{host['name']} ({host['address']}), PowerShell. "
                 f"Last known info: {json.dumps(info)}. Notes: {host['notes'] or '-'}")
             now.append(f"Session on {host['name']}: " + (
-                "OPEN." if host["id"] in remote.sessions else "NOT OPEN (ask the technician to run the connect command)."))
+                "OPEN." if host["id"] in remote.sessions else
+                "CONNECTION LOST. It reconnects by itself: tell the engineer, and try again later." if remote.returning(host["id"])
+                else "NOT OPEN (ask the technician to run the connect command)."))
         if len(attached) > 1:
             lines.append("Several servers are attached. To check or change the same thing on more than one, call "
                          "remote_powershell once with hosts=[...] rather than once per server. Name the server in "

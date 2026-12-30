@@ -5,29 +5,38 @@ Starts the app on a free port with a temporary database, creates a join code, ru
 in powershell.exe, drives commands through the console WebSocket, then ends the session.
 """
 import asyncio
+import contextlib
+import faulthandler
 import json
 import os
+import random
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 BACKEND = Path(__file__).resolve().parents[1]
 PASSWORD = "test-password-" + os.urandom(4).hex()
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """Below the ports Windows gives to outgoing connections, so nothing takes it while the app restarts."""
+    while True:
+        port = random.randint(20000, 40000)
+        with socket.socket() as s, contextlib.suppress(OSError):
+            s.bind(("127.0.0.1", port))
+            return port
 
 
 def check_blocked() -> None:
@@ -68,6 +77,50 @@ def check_blocked() -> None:
         else:
             assert out.strip().startswith("Not from Tether") and "RAN" not in out, (shell, path, out)
     srv.shutdown()
+
+
+@contextlib.contextmanager
+def app_running():
+    """The real app on a free port with its own database: (address, restart)."""
+    port = free_port()
+    data = tempfile.mkdtemp(prefix="hz-itest-")
+    env = {**os.environ, "SECRET_KEY": "k" * 40, "ADMIN_PASSWORD": PASSWORD, "DATA_DIR": data,
+           "ALLOW_INSECURE_AGENT": "true", "COOKIE_SECURE": "false", "REQUIRE_ELEVATION": "false",
+           "HATZ_API_KEY": "unused", "PUBLIC_URL": ""}
+    base = f"http://127.0.0.1:{port}"
+    app = None
+
+    def start() -> None:
+        nonlocal app
+        app = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)], cwd=BACKEND, env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)  # so only it gets the Ctrl+Break
+        for _ in range(80):
+            try:
+                httpx.get(base + "/api/health", timeout=2)
+                return
+            except httpx.HTTPError:
+                time.sleep(0.25)
+        raise AssertionError("the app did not start")
+
+    def stop(kill: bool = True) -> None:
+        if kill:
+            app.kill()  # like a crash or a power cut
+        else:
+            app.send_signal(signal.CTRL_BREAK_EVENT)  # a normal shutdown, as in an update
+        app.wait(20)
+
+    def restart(kill: bool) -> None:
+        stop(kill)
+        time.sleep(3)  # long enough for the first try to fail
+        start()
+
+    try:
+        start()
+        yield base, restart
+    finally:
+        stop()
+        shutil.rmtree(data, ignore_errors=True)
 
 
 async def scenario(base: str) -> None:
@@ -146,32 +199,95 @@ async def scenario(base: str) -> None:
         assert "session ended" in out, out
 
 
+async def persistent(base: str, shell: str, restart, kill: bool) -> None:
+    """A persistent window outlives a Tether restart with its PowerShell state, and ends when told to."""
+    async with httpx.AsyncClient(base_url=base, timeout=30) as c:
+        (await c.post("/api/login", json={"username": "admin", "password": PASSWORD})).raise_for_status()
+        (await c.put("/api/settings", json={"allow_persistent_sessions": True})).raise_for_status()
+        await c.get("/api/me")
+        j = (await c.post("/api/join-codes", json={"idle_minutes": 60})).json()
+        log = tempfile.TemporaryFile()
+        proc = subprocess.Popen([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", j["command"]],
+                                stdout=log, stderr=subprocess.STDOUT)
+
+        async def live(want: bool = True, seconds: int = 45) -> dict:
+            for _ in range(seconds * 4):
+                try:
+                    rows = (await c.get("/api/sessions")).json()
+                    if bool(rows) == want:
+                        return rows[0] if rows else {}
+                except httpx.HTTPError:
+                    pass  # restarting
+                await asyncio.sleep(0.25)
+            raise AssertionError(f"session open: expected {want}")
+
+        async def run(hid: int, cmd: str, during=None) -> dict:
+            async with connect(base.replace("http", "ws") + f"/ws/console/{hid}", origin=base,
+                               additional_headers={"Cookie": f"hz_session={c.cookies['hz_session']}"}) as ws:
+                await ws.recv()
+                await ws.send(json.dumps({"type": "exec", "command": cmd}))
+                if during:  # with the console still open: closing it would cancel the command
+                    await asyncio.sleep(1.5)
+                    during()
+                    return {}
+                while True:
+                    m = json.loads(await ws.recv())
+                    if m["type"] == "result":
+                        return m
+
+        try:
+            s = await live()
+            hid = s["host_id"]
+            assert s["idle_minutes"] == 60, s
+            (await c.put(f"/api/hosts/{hid}/session-limit", json={"idle_minutes": 0})).raise_for_status()
+            r = await run(hid, "$kept = 'still here'; $PID")
+            pid = r["output"].strip()
+            marker = Path(tempfile.gettempdir()) / f"tether-itest-{os.urandom(4).hex()}"
+            # Lost in the middle of a command: the command stops, the window comes back.
+            began = time.time()
+            with contextlib.suppress(ConnectionClosed):
+                await run(hid, f"Start-Sleep 12; Set-Content '{marker}' x", during=lambda: restart(kill))
+            s = await live()
+            assert s["idle_closes_at"] is None, s
+            r = await run(hid, '"$PID $kept"')
+            assert r["output"].strip() == f"{pid} still here", r
+            await asyncio.sleep(max(0, 14 - (time.time() - began)))
+            assert not marker.exists(), "the interrupted command carried on"
+            (await c.post(f"/api/hosts/{hid}/disconnect")).raise_for_status()
+            proc.wait(timeout=15)
+            assert not (await c.get("/api/sessions/waiting")).json()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            log.seek(0)
+            out = log.read().decode(errors="replace")
+            print(f"--- {shell}\n{out}" if "-v" in sys.argv else "", end="")
+        for text in ("60 min idle", "stays open until", "Connection lost", "Connected again", "session ended (closed by server"):
+            assert text in out, (text, out)
+
+
+def persistent_run(shell: str, kill: bool) -> None:
+    with app_running() as (base, restart):
+        asyncio.run(persistent(base, shell, restart, kill))
+
+
 def main() -> None:
     if not shutil.which("powershell.exe"):
         print("skipped: needs Windows PowerShell")
         return
+    faulthandler.dump_traceback_later(90, exit=True)
     check_blocked()
-    port = free_port()
-    data = tempfile.mkdtemp(prefix="hz-itest-")
-    env = {**os.environ, "SECRET_KEY": "k" * 40, "ADMIN_PASSWORD": PASSWORD, "DATA_DIR": data,
-           "ALLOW_INSECURE_AGENT": "true", "COOKIE_SECURE": "false", "REQUIRE_ELEVATION": "false",
-           "HATZ_API_KEY": "unused", "PUBLIC_URL": ""}
-    app = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)], cwd=BACKEND, env=env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        base = f"http://127.0.0.1:{port}"
-        for _ in range(40):
-            try:
-                httpx.get(base + "/api/health")
-                break
-            except httpx.HTTPError:
-                time.sleep(0.25)
-        asyncio.run(scenario(base))
-        print("connect integration test passed")
-    finally:
-        app.terminate()
-        app.wait(10)
-        shutil.rmtree(data, ignore_errors=True)
+
+    def basics() -> None:
+        with app_running() as (base, _):
+            asyncio.run(scenario(base))
+
+    # Each on its own copy of the app, at the same time.
+    with ThreadPoolExecutor() as pool:
+        for f in [pool.submit(basics), *(
+                pool.submit(persistent_run, sh, sh == "powershell.exe") for sh in ("powershell.exe", "pwsh.exe") if shutil.which(sh))]:
+            f.result()
+    print("connect integration test passed")
 
 
 if __name__ == "__main__":

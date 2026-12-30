@@ -408,6 +408,7 @@ pre.output.err { color: var(--red-text); border-color: #4a2523; }
 .card.session { display: flex; flex-direction: column; gap: 8px; margin: 0; }
 .card.session .top { display: flex; align-items: center; gap: 10px; }
 .card.session .top b { font-size: 15px; }
+select.timeout { width: auto; align-self: flex-start; } .card.session select.timeout { height: 28px; padding: 0 28px 0 8px; font-size: 12.5px; }
 
 /* ---------- console ---------- */
 .console-page { display: flex; flex-direction: column; height: 100%; max-width: none; }

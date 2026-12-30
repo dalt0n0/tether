@@ -43,7 +43,7 @@ class FakeSession(R.AgentSession):
     async def send(self, msg):
         pass
 
-    async def close(self, reason):
+    async def close(self, reason, again=False):
         self.closed.set()
 
     async def run(self, command, timeout, cancel, by):

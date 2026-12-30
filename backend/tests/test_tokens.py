@@ -45,7 +45,7 @@ class FakeSession(R.AgentSession):
             out = HUGE if "Huge" in msg["command"] else f"ok: {msg['command']}"
             self.deliver({"id": msg["id"], "output": out, "error_count": 0, "exit_code": 0, "duration_ms": 5})
 
-    async def close(self, reason):
+    async def close(self, reason, again=False):
         self.closed.set()
 
 

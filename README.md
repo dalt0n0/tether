@@ -69,13 +69,32 @@ Nothing is installed on the servers and no server credentials are stored anywher
    (`[10:42:01] alice via Tether agent > Get-Service …`) and written to `%ProgramData%\Tether\sessions\*.log`,
    a folder only Administrators and SYSTEM can open (if that folder isn't safe to use, the log goes to your temp folder).
 5. The session ends, and nothing keeps running, when any of these happens:
-   - 30 minutes with no commands (enforced by both sides);
+   - 30 minutes with no commands (enforced by both sides), or the timeout you picked for that session;
    - the 8-hour hard limit is reached;
    - the window is closed or Ctrl+C is pressed;
    - an engineer clicks *End session*;
    - the same server connects again.
 
-There is no persistence, service, scheduled task or stored secret on the server.
+There is no service, scheduled task or stored secret on the server.
+
+### Timeouts and persistent sessions
+
+Pick a session's timeout when you create its connect command, or change it later on its card in **Sessions**. Admins set the
+default and the hard limit under **Admin > Agent settings > Server sessions** (`REMOTE_IDLE_MINUTES` and
+`SESSION_MAX_HOURS` in `.env` give the first values).
+
+For longer work an admin can allow **persistent sessions** there (off by default). Pick **Keep open until ended** and the
+session has no time limits, and reconnects by itself after a network drop or a Tether restart, with its PowerShell
+variables intact. A command that was running when the connection dropped is stopped, not repeated.
+
+- It still lives in that one PowerShell window. Closing the window, signing out or restarting the server ends it.
+- To reconnect, the window holds a random 256-bit key in memory; it isn't written to the server's disk by Tether, and Tether
+  stores only its SHA-256. The key works only for that computer name and that person.
+- The key stops working when anyone ends the session, a newer session from that server replaces it, its owner is disabled,
+  deleted or made a viewer, an admin turns persistent sessions off, or after 3 days without a connection.
+- For as long as it is open, whoever controls that person's Tether account can run commands on the server with the
+  window's rights. End it when you're done. Every connection, loss and timeout change is in the audit log.
+- Selecting text in a PowerShell window pauses it, and the session with it, until you press Esc.
 
 ## What you get
 
@@ -94,7 +113,7 @@ There is no persistence, service, scheduled task or stored secret on the server.
 | **Approval modes** | **Approve**: anything that may change state waits for you (read-only commands run at once, which you can turn off). **Auto**: everything runs. **Read-only**: anything that may change state is refused. |
 | **Protected patterns** | Regexes (reboot, `Format-Volume`, `Remove-Item -Recurse`, firewall/NIC changes, AD deletes…) that **always** need approval, even in Auto. You can edit the list in Settings. |
 | **Approval cards** | Show what the change is for, its values now and after, how to undo it, the exact command and why it was flagged. The description comes from the agent; the command is what runs. Buttons: approve, preview with `-WhatIf`, edit then run, or deny with a note to the agent. The **⋯** menu can allow every command on that server (or those servers) for the rest of the chat. |
-| **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Only servers with a live session are shown; nothing about them is kept for reuse. |
+| **Sessions** | One-click connect command with a copy button and expiry countdown. Live sessions show who started them, the source IP, whether the window is elevated, an idle countdown and the hard limit. Set the timeout per session, or keep one open until you end it. Only servers with a live session are shown. |
 | **Console** | An interactive web shell on a live session. Command history, Ctrl+C, and an audit entry for every command. |
 | **Ctrl+K command bar** | `connect` creates a connect command. `ps dc01` opens a console. `fix web02 IIS returns 503` starts the agent on that server. `auto …` / `ro …` start it in other modes. |
 | **Users** | Viewer / operator / admin roles, one-time passwords, TOTP two-factor, optional Microsoft Entra ID sign-in. Each person's chats, sessions and personal MCP servers are their own. |

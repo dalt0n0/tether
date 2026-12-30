@@ -22,7 +22,7 @@ The design and its limits are described under "Security model" in the README.
 
 | Version | Supported |
 |---|---|
-| 1.3.x (latest) | Yes |
+| 1.4.x (latest) | Yes |
 | 1.0.x to 1.2.x | No: upgrade to 1.3 (no breaking changes) |
 | Builds from before 1.0.0 | No: upgrade to the latest release |
 
