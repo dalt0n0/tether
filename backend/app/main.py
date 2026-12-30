@@ -939,20 +939,16 @@ def new_join_code(body: JoinIn, user=Operator):
 
 
 _CONNECT_TEMPLATE = (Path(__file__).parent / "connect.ps1").read_text(encoding="utf-8")
-_SCRIPT_START = "# Tether remote session"
-assert _CONNECT_TEMPLATE.startswith(_SCRIPT_START)
+assert _CONNECT_TEMPLATE.startswith("# Tether")  # what connect_command looks for
 
 
 def connect_command(url: str) -> str:
-    """The one-liner people paste. It runs what it downloads only if that is Tether's script: a web filter or proxy
-    that answers in Tether's place (a block page, a sign-in page) gets reported, not run as PowerShell."""
-    return ("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; "
-            f"$s = (iwr '{url}' -UseBasicParsing).Content; "
-            f"if (\"$s\" -like '{_SCRIPT_START}*') {{ iex $s }} else {{ "
-            "$t = if (\"$s\" -match '<title>\\s*([^<]+)') { $Matches[1].Trim() } else { (\"$s\" -replace '\\s+', ' ').Trim() }; "
-            "Write-Warning (\"That address didn't return Tether's connect script, so nothing was run. Something on this \" + "
-            "\"network, such as a web filter or proxy, probably answered instead. It said: \" + "
-            "$t.Substring(0, [Math]::Min(200, $t.Length))) }")
+    """The one-liner people paste. It runs the download only if it is Tether's script, so a web filter's block or
+    sign-in page isn't run as PowerShell. Older servers need TLS 1.2 switched on first."""
+    return (f"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm '{url}' | "
+            "% { if ($_ -like '# Tether*') { iex $_ } else { 'Not from Tether, so not run. Web filter?' } }")
+
+
 _code_hits: dict[str, list[float]] = {}
 # The address is pasted into a script that runs elevated, inside single quotes: allow only URL characters.
 _SAFE_SERVER = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?(/[A-Za-z0-9._~\-/]*)?$")

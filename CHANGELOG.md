@@ -6,6 +6,18 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-30
+
+### Changed
+
+- The connect command is less than half as long. It still runs nothing but Tether's own script; when something else
+  answers, such as a web filter, it says so in one line instead of quoting the page.
+
+### Upgrading from 1.2.0
+
+No settings to change. Update as described in the README's "Versions and upgrades". As with any restart, open server
+sessions end and unused connect commands stop working, so create new ones afterwards.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added
@@ -228,7 +240,8 @@ This release includes three internal security reviews. Their main results are be
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
   renamed.
 
-[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/dalt0n0/tether/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/dalt0n0/tether/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dalt0n0/tether/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dalt0n0/tether/releases/tag/v1.0.0

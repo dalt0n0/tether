@@ -12,7 +12,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -26,6 +28,46 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def check_blocked() -> None:
+    """A page that isn't Tether's script (a web filter's, say) is never run, in either PowerShell."""
+    os.environ.update(SECRET_KEY="k" * 40, DATA_DIR=tempfile.mkdtemp(prefix="hz-itest-"))
+    sys.path.insert(0, str(BACKEND))
+    from app.main import connect_command
+    pages = {"/html": ("text/html", "<!DOCTYPE html><html><title>Blocked</title>\n<script>x</script></html>"),
+             "/xml": ("application/xml", "<html><body>Write-Output RAN</body></html>"),
+             "/script": ("text/plain", "Write-Output RAN"),
+             "/tether": ("text/plain; charset=utf-8", "# Tether remote session.\nWrite-Output RAN")}
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            kind, body = pages.get(self.path, ("text/plain", "This connect code is invalid"))
+            self.send_response(200 if self.path in pages else 404)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    procs = {(shell, path): subprocess.Popen(
+        [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+         connect_command(f"http://127.0.0.1:{srv.server_port}{path}")],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for shell in ("powershell.exe", "pwsh.exe") if shutil.which(shell) for path in (*pages, "/spent-code")}
+    for (shell, path), proc in procs.items():
+        out = proc.communicate(timeout=60)[0].decode(errors="replace")
+        if path == "/tether":
+            assert out.strip() == "RAN", (shell, path, out)
+        elif path == "/spent-code":
+            assert "code is invalid" in out and "RAN" not in out, (shell, path, out)
+        else:
+            assert out.strip().startswith("Not from Tether") and "RAN" not in out, (shell, path, out)
+    srv.shutdown()
 
 
 async def scenario(base: str) -> None:
@@ -108,6 +150,7 @@ def main() -> None:
     if not shutil.which("powershell.exe"):
         print("skipped: needs Windows PowerShell")
         return
+    check_blocked()
     port = free_port()
     data = tempfile.mkdtemp(prefix="hz-itest-")
     env = {**os.environ, "SECRET_KEY": "k" * 40, "ADMIN_PASSWORD": PASSWORD, "DATA_DIR": data,
