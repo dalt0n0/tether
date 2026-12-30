@@ -39,6 +39,7 @@ jobs:
           python tests/test_updates.py
           python tests/test_chat_flow.py
           python tests/test_tokens.py
+          python tests/test_tools.py
       - name: Dependency vulnerabilities
         run: pip-audit -r requirements.txt
       - name: Static analysis
@@ -83,5 +84,11 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
             -d '{"username":"admin","password":"ci-admin-password-1"}' http://127.0.0.1:8000/api/login)
           echo "sign-in: $code"; test "$code" = 200
+      - name: The optional search container answers with JSON
+        run: |
+          docker run -d --name searxng -p 8080:8080 -e SEARXNG_SECRET="$(openssl rand -hex 32)" \
+            -v "$PWD/deploy/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng:latest
+          for i in $(seq 1 40); do curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -fsS 'http://127.0.0.1:8080/search?q=windows&format=json' | python3 -c 'import json, sys; json.load(sys.stdin)["results"]'
       - if: always()
-        run: docker logs tether || true
+        run: docker logs tether || true; docker logs searxng || true

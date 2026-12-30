@@ -6,6 +6,51 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-30
+
+### Security
+
+- **A command cut off by the model's length limit no longer runs.** The missing part could be the end of the script or
+  the name of the server, in which case it ran on the chat's default server; in Auto mode without anyone looking. Such a
+  call is now refused and the model is told to send it again in smaller steps.
+- **An address approved as public can't turn into an internal one.** The page reader looked the name up a second time
+  before fetching, so a name that had changed in between could reach an internal address without approval.
+- An address the agent put together itself now needs approval in Approve and Read-only mode, because an address can carry
+  data to the site it names. You can allow a site for the rest of the chat. Addresses you typed, search results and
+  Microsoft's documentation sites still open at once, and Auto mode doesn't ask.
+- Text from web pages and connected tools is marked as untrusted for the model.
+
+### Added
+
+- **Web search with every model provider**, through your own SearXNG server or a Brave Search key, under **Admin > Agent
+  settings**. The default stays the provider's own search (Hatz AI and Anthropic).
+- The agent can read PDFs from the web, and long pages part by part.
+- Search results show as links in the chat.
+
+### Changed
+
+- Web pages reach the model as clean text: menus and footers left out, line breaks, lists and tables kept.
+- With Anthropic, search results go back to the model complete, so it can quote them later in the chat.
+- Chats with many commands per step reuse more of the provider's prompt cache.
+
+### Fixed
+
+- An answer that reached the length limit says so instead of just ending, and an empty answer is asked for once more and
+  then reported, instead of ending the turn without a word.
+- Malformed tool calls, and calls to tools that don't exist, go back to the model with the reason. Before, you could be
+  asked to approve them.
+- Searches that Anthropic pauses half-way are finished.
+- Tool calls from local servers that number every call 0 or repeat the tool's name are read correctly.
+- A chat with web search on says so when the chosen model can't search.
+- A refused or rate-limited model call isn't sent a second time.
+
+### Upgrading from 1.2.x
+
+Upgrade soon: the first two security fixes concern every earlier version. No settings to change; web search works as
+before until an admin picks an engine or `.env` names a SearXNG server (see "Web search" in the README). Update as
+described in the README's "Versions and upgrades", including `docker-compose.yml` if you want SearXNG next to Tether. As
+with any restart, open server sessions end and unused connect commands stop working.
+
 ## [1.2.1] - 2026-12-30
 
 ### Changed
@@ -240,7 +285,8 @@ This release includes three internal security reviews. Their main results are be
 - If you ran a build from before 16 December 2026, everyone signs in again once: the session cookie was
   renamed.
 
-[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/dalt0n0/tether/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/dalt0n0/tether/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/dalt0n0/tether/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/dalt0n0/tether/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dalt0n0/tether/compare/v1.0.0...v1.1.0

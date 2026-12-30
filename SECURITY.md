@@ -22,9 +22,9 @@ The design and its limits are described under "Security model" in the README.
 
 | Version | Supported |
 |---|---|
-| 1.2.x (latest) | Yes |
-| 1.0.x and 1.1.x | No: upgrade to 1.2 (no breaking changes) |
+| 1.3.x (latest) | Yes |
+| 1.0.x to 1.2.x | No: upgrade to 1.3 (no breaking changes) |
 | Builds from before 1.0.0 | No: upgrade to the latest release |
 
-Security fixes ship as a patch release (for example `1.2.2`) of the latest minor version. See
+Security fixes ship as a patch release (for example `1.3.1`) of the latest minor version. See
 [docs/VERSIONING.md](docs/VERSIONING.md) for how versions and upgrades work.

@@ -28,5 +28,21 @@ services:
     pids_limit: 512
     mem_limit: 2g
 
+  # Optional: a search engine for the agent. Started when .env has COMPOSE_PROFILES=search (see "Web search" in the
+  # README). It publishes no port, so only Tether can reach it.
+  searxng:
+    profiles: [search]
+    image: searxng/searxng:latest
+    container_name: tether-searxng
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+    volumes:
+      - ./deploy/searxng/settings.yml:/etc/searxng/settings.yml:ro
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+
 volumes:
   tether-data:

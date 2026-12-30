@@ -220,10 +220,26 @@ function SignIn() {
 function AgentSettings() {
   const [s, setS] = useState<any>(null);
   const [patterns, setPatterns] = useState("");
+  const [search, setSearch] = useState<any>(null);
+  const [testing, setTesting] = useState(false);
+  const [tested, setTested] = useState<{ ok: boolean; text: string } | null>(null);
   const [msg, setMsg] = useState("");
   useEffect(() => {
     api("/api/settings").then((r) => { setS(r); setPatterns((r.always_confirm || []).join("\n")); });
+    api("/api/admin/search").then(setSearch);
   }, []);
+  const saveSearch = async () => setSearch(await api("/api/admin/search", { method: "PUT", body: {
+    engine: search.engine, searxng_url: search.searxng_url, brave_key: search.brave_key || null } }));
+  const testSearch = async () => {
+    setTesting(true);
+    setTested(null);
+    try {
+      await saveSearch();
+      const r = await api("/api/admin/search/test", { method: "POST" });
+      setTested({ ok: true, text: `Works: ${r.results} results.` });
+    } catch (e: any) { setTested({ ok: false, text: e.message }); }
+    setTesting(false);
+  };
   if (!s) return <div className="page muted">Loading…</div>;
   const save = async () => {
     const r = await api("/api/settings", { method: "PUT", body: {
@@ -235,6 +251,7 @@ function AgentSettings() {
     } }).catch((e) => { setMsg(""); alert(e.message); return null; });
     if (!r) return;
     setS(r);
+    if (search) try { await saveSearch(); } catch (e: any) { setMsg(""); alert(e.message); return; }
     setMsg("Saved.");
     setTimeout(() => setMsg(""), 2500);
   };
@@ -246,8 +263,27 @@ function AgentSettings() {
         <label>Default model for new chats<ModelSelect sharedOnly value={s.default_model || ""} connectionId={s.default_connection_id}
           onChange={(m, c) => setS({ ...s, default_model: m, default_connection_id: c })} /></label>
         <p className="muted small">With none picked, a new chat starts on the first model of the first connection its person can use.</p>
-        <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow web search (Hatz AI and Anthropic connections; off in each chat until turned on there)</label>
-        <label>Web searches per reply<input type="number" min={1} max={10} value={s.web_search_max_uses} onChange={(e) => setS({ ...s, web_search_max_uses: e.target.value })} /></label>
+      </div>
+      <div className="card">
+        <h3>Web search</h3>
+        <label className="check"><input type="checkbox" checked={!!s.enable_web_search} onChange={(e) => setS({ ...s, enable_web_search: e.target.checked })} /> Allow web search (off in each chat until turned on there)</label>
+        <label>Web searches per message<input type="number" min={1} max={10} value={s.web_search_max_uses} onChange={(e) => setS({ ...s, web_search_max_uses: e.target.value })} /></label>
+        {search && <>
+          <label>Search with
+            <select value={search.engine} onChange={(e) => setSearch({ ...search, engine: e.target.value })}>
+              {Object.entries(search.engines as Record<string, string>).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          </label>
+          <p className="muted small">{search.engine === "model" ? "Works with Hatz AI and Anthropic connections only. The other two work with every provider."
+            : search.engine === "searxng" ? "A search server you run yourself, free and without an account. The README shows how to add one next to Tether."
+            : "Needs an API key from Brave. Searches are billed by Brave to that key."}</p>
+          {search.engine === "searxng" && <label>SearXNG address<input value={search.searxng_url} placeholder="http://searxng:8080"
+            onChange={(e) => setSearch({ ...search, searxng_url: e.target.value })} /></label>}
+          {search.engine === "brave" && <label>Brave Search API key<input type="password" autoComplete="off" value={search.brave_key || ""}
+            placeholder={search.has_key ? "Saved. Type a new one to replace it" : ""} onChange={(e) => setSearch({ ...search, brave_key: e.target.value })} /></label>}
+          {search.engine !== "model" && <div className="row gap"><button className="btn" disabled={testing} onClick={testSearch}>{testing ? "Searching…" : "Save and test search"}</button>
+            {tested && <span className={"small " + (tested.ok ? "ok" : "danger-text")} role="status">{tested.text}</span>}</div>}
+        </>}
       </div>
       <div className="card">
         <h3>Tether Auto</h3>

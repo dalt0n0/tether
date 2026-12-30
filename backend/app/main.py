@@ -18,8 +18,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, workflows
-from .agent import DEFAULTS, MODES, _is_private_url, cfg, conv_host_ids, record_usage, runners, stored_messages, watchers
+from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, web, workflows
+from .agent import DEFAULTS, MODES, cfg, conv_host_ids, record_usage, runners, stored_messages, watchers
 from .mcp_manager import mcp
 from .remote import AgentSession, enrollment, remote, upsert_host
 from .security import (COOKIE, ROLES, create_session, decrypt, delete_session, delete_user_sessions, encrypt,
@@ -631,6 +631,48 @@ def put_settings(body: dict[str, Any], user=Admin):
     return get_settings(user)
 
 
+class SearchIn(BaseModel):
+    engine: str
+    searxng_url: str = ""
+    brave_key: str | None = None  # None keeps the saved one
+
+
+@app.get("/api/admin/search")
+def get_search(user=Admin):
+    return {**web.config(), "engines": web.ENGINES}
+
+
+@app.put("/api/admin/search")
+def put_search(body: SearchIn, user=Admin):
+    """The engine behind the agent's web searches. The address may be internal: only admins set it."""
+    url, saved = body.searxng_url.strip().rstrip("/"), db.get_setting("search") or {}
+    key = encrypt(body.brave_key.strip()) if (body.brave_key or "").strip() else saved.get("brave_key_enc")
+    if body.engine not in web.ENGINES:
+        raise HTTPException(400, "Unknown search engine")
+    if url and not re.fullmatch(r"https?://[^\s/?#@]+(/[^\s?#]*)?", url):
+        raise HTTPException(400, "The SearXNG address must look like http://host:8080")
+    if body.engine == "searxng" and not (url or settings.searxng_url):
+        raise HTTPException(400, "Enter the address of your SearXNG server")
+    if body.engine == "brave" and not key:
+        raise HTTPException(400, "Enter a Brave Search API key")
+    db.set_setting("search", {"engine": body.engine, "searxng_url": url[:300], "brave_key_enc": key})
+    _audit_admin(user, f"web search: {web.ENGINES[body.engine]}")
+    return get_search(user)
+
+
+@app.post("/api/admin/search/test")
+async def test_search(user=Admin):
+    if not web.engine():
+        raise HTTPException(400, "The model provider searches by itself; there is nothing to test here.")
+    try:
+        found = await web.search("Windows Server release health")
+    except web.WebError as e:
+        raise HTTPException(502, str(e))
+    if not found:
+        raise HTTPException(502, "The search engine answered, but found nothing. Its own sources may be blocked or switched off.")
+    return {"results": len(found), "first": found[0]["title"]}
+
+
 def _audit_admin(actor: dict, action: str) -> None:
     db.ex("INSERT INTO audit(ts,username,host,tool,command,decision,ok,duration_ms) VALUES(?,?,?,?,?,?,?,?)",
           (db.now(), actor["username"], None, "admin", action, "changed", 1, 0))
@@ -1062,7 +1104,7 @@ def _validate_mcp(body: McpIn, user: dict, shared: bool, sid: int | None = None)
         # and a URL inside the network would let anyone reach internal services through Tether.
         if body.transport != "http":
             raise HTTPException(400, "Personal MCP servers must be remote (HTTP). Ask an admin for a local one.")
-        if _is_private_url(body.url or "") or not (body.url or "").startswith("https://"):
+        if web.is_private(body.url or "") or not (body.url or "").startswith("https://"):
             raise HTTPException(400, "Personal MCP servers must be public https:// URLs.")
     owner = None if shared else user["id"]
     clash = db.q("SELECT id FROM mcp_servers WHERE lower(name)=lower(?) AND (owner_id IS NULL OR owner_id IS ? "

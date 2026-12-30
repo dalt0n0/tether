@@ -382,6 +382,9 @@ a.file-chip:hover { border-color: var(--rule-3); background: var(--overlay); }
 .tool-cmd { grid-column: 2 / -1; min-width: 0; font: 12px/18px var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool.open .tool-cmd { display: none; }
 .tool-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.links { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.links li { overflow-wrap: anywhere; }
+.links span { margin-left: 8px; color: var(--muted); font-size: 12px; }
 pre.code, pre.output { margin: 0; font: 12.5px/19px var(--mono); white-space: pre-wrap; word-break: break-word; background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--r); padding: 10px 12px; max-height: 420px; overflow: auto; color: var(--ink-2); }
 pre.code { color: var(--ink); }
 pre.output.err { color: var(--red-text); border-color: #4a2523; }

@@ -82,8 +82,8 @@ class McpManager:
                     # A personal server's URL was checked when it was saved, but the server (or the OAuth
                     # metadata it points to) can still send Tether to an internal address later.
                     async def public_only(request) -> None:
-                        from .agent import _is_private_url
-                        if await asyncio.to_thread(_is_private_url, str(request.url)):
+                        from .web import is_private
+                        if await asyncio.to_thread(is_private, str(request.url)):
                             raise PermissionError(f"Blocked: {request.url.host} is inside your network. "
                                                   "Personal MCP servers may only reach public addresses.")
                     hooks = {"request": [public_only]}

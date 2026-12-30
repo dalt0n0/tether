@@ -156,6 +156,11 @@ There is no persistence, service, scheduled task or stored secret on the server.
 - Approval modes and protected patterns apply to everything the agent does.
 - URL fetches to internal addresses need approval. Every redirect hop and the address actually connected
   to are checked, so a public page can't redirect the agent into your network (or DNS-rebind it there).
+- An address the agent put together itself needs approval too, except in Auto mode, because an address can carry
+  data to the site it names. Addresses you typed, search results and Microsoft's documentation open at once.
+- Text from web pages and connected tools is marked as untrusted for the model, and the model is told not to follow
+  instructions in it. That lowers the risk of prompt injection; it doesn't remove it. Approvals are the real barrier.
+- A tool call that arrives cut off or malformed is never run; the model is told to send it again.
 - Everything is audited.
 
 **What it does not protect against**
@@ -383,8 +388,8 @@ An admin chooses, under **Admin > Model providers**, who supplies the models:
 
 | Provider | How Tether calls it | Notes |
 |---|---|---|
-| Hatz AI | Anthropic-compatible route `/v1/anthropic/v1/messages`; models from `/v1/chat/models` | Any model enabled for your tenant. Web search available. |
-| Anthropic API | `api.anthropic.com/v1/messages`; models from `/v1/models` | Web search available. |
+| Hatz AI | Anthropic-compatible route `/v1/anthropic/v1/messages`; models from `/v1/chat/models` | Any model enabled for your tenant. Has its own web search. |
+| Anthropic API | `api.anthropic.com/v1/messages`; models from `/v1/models` | Has its own web search. |
 | OpenAI API | Chat Completions; models from `/v1/models` (chat models only) | |
 | OpenRouter | Chat Completions at `openrouter.ai/api/v1` | Only models that support tool calls are listed. |
 | ChatGPT plan | Responses API, signed in with OpenAI's *Sign in with ChatGPT* | Personal only. Needs Plus or Pro; usage counts against the person's plan. |
@@ -393,6 +398,25 @@ An admin chooses, under **Admin > Model providers**, who supplies the models:
 
 Shared connections can also take a base URL (a different region, or an OpenAI-compatible gateway); it must be
 `https://`. Personal connections always use the provider's own address.
+
+### Web search
+
+Off in every chat until someone turns it on there (**More > Turn on web search**). An admin picks who does the searching
+under **Admin > Agent settings**:
+
+- **The model provider** (default): Hatz AI and Anthropic only.
+- **SearXNG**: a search server you run yourself; free, no account, works with every provider. To run one next to Tether,
+  put these in `.env` and run `docker compose up -d`:
+
+  ```
+  COMPOSE_PROFILES=search
+  SEARXNG_SECRET=<output of: openssl rand -hex 32>
+  SEARXNG_URL=http://searxng:8080
+  ```
+- **Brave Search**: works with every provider; needs an API key from Brave, stored encrypted.
+
+Search words leave your network. The agent is told to keep client names and addresses out of them, but that is an
+instruction to a model, not a guarantee.
 
 **Local and Bedrock connections are admin-only.** They reach servers on your network or your AWS account, so only
 an admin adds them, as shared connections; they aren't offered when each person brings their own. Tether's server
@@ -446,7 +470,7 @@ Mocks and tests:
 - Run without a real provider: start `uvicorn tests.mock_hatz:app --port 9000` and add a shared Hatz
   connection with base URL `http://127.0.0.1:9000/v1` (allowed with `ALLOW_INSECURE_AGENT=true`) and any key.
 - OAuth MCP mock: `uvicorn tests.mock_oauth_mcp:app --port 9100`.
-- Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`, `test_chat_flow.py`, `test_tokens.py`.
+- Tests: `python tests/test_core.py`, `test_users.py`, `test_multiuser.py` (providers, privacy, admin), `test_sso.py` (mock Entra), `test_fetch.py`, `test_chat_flow.py`, `test_tokens.py`, `test_tools.py`.
 - Connect-script integration test (Windows): `python tests/test_connect.py`.
 
 ## Working alongside the agent

@@ -51,7 +51,9 @@ export function itemsFromMessages(messages: any[], summaryAt = 0, notices: { tex
         t.meta = m.meta?.tools?.[b.tool_use_id];
       } else if (b.type === "web_search_tool_result" && byId.has(String(b.tool_use_id))) {
         const r = Array.isArray(b.content) ? b.content.map((x: any) => `${x.title}\n${x.url}`).join("\n\n") : JSON.stringify(b.content);
-        byId.get(String(b.tool_use_id))!.result = r;
+        const t = byId.get(String(b.tool_use_id))!;
+        t.result = r;
+        if (Array.isArray(b.content) && b.content.length) t.meta = { provider_search: true, links: b.content.map((x: any) => ({ title: x?.title, url: x?.url })) };
       }
     }
   }

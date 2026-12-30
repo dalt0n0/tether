@@ -125,6 +125,7 @@ export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
   const denyButton = useRef<HTMLButtonElement>(null);
   const isShell = a.tool === "remote_powershell";
   const writes = isShell && a.risk === "write";
+  const page = a.tool === "fetch_url"; // reading a web page is not "running" anything
   const several = isShell && a.target.includes(", ");
   const edited = editing && cmd !== a.command;
   const { changes, undo } = claims(a.input);
@@ -134,10 +135,10 @@ export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
   return (
     <section className={"approval" + (a.critical ? " critical" : "")} aria-label="Waiting for your approval">
       <div className="approval-head">
-        {a.critical ? `Protected command${on}, waiting for you` : writes ? `Change${on}, waiting for you` : isShell ? `Command${on}, waiting for you` : `${toolLabel(a.tool)}, waiting for you`}
+        {a.critical === "internal-url" ? "Address inside your network, waiting for you" : a.critical ? `Protected command${on}, waiting for you` : writes ? `Change${on}, waiting for you` : isShell ? `Command${on}, waiting for you` : `${toolLabel(a.tool)}, waiting for you`}
         {more > 0 && <span className="queue">{more} more after this</span>}
       </div>
-      <h2>{purpose || (writes ? "The agent gave no reason for this command" : isShell ? "Run this command" : `Use ${toolLabel(a.tool)}`)}</h2>
+      <h2>{purpose || (writes ? "The agent gave no reason for this command" : isShell ? "Run this command" : page ? "Open this web address" : `Use ${toolLabel(a.tool)}`)}</h2>
       {a.critical && (
         <div className="critical-note">
           <Icon name="warn" size={15} />
@@ -170,7 +171,7 @@ export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
       ) : (
         <div className="approval-actions">
           <button className="btn approve" onClick={() => onDecide({ decision: "approve", edited_command: edited ? cmd : undefined })}>
-            {edited ? "Run edited command" : "Approve and run"}
+            {edited ? "Run edited command" : page ? "Approve and open" : "Approve and run"}
           </button>
           {isShell && onPreview && (
             <button className="btn" disabled={preview?.loading} onClick={() => onPreview(edited ? cmd : undefined)}
@@ -185,10 +186,11 @@ export function ApprovalCard({ a, onDecide, more = 0, preview, onPreview }: {
             <Menu label={<Icon name="more" size={16} />} title="More approval options" className="btn icon" up right>
               {(close) => (
                 <div className="always">
-                  <b>{isShell ? `Stop asking about ${several ? "these servers" : a.target}` : `Stop asking about ${toolLabel(a.tool)}`}</b>
+                  <b>{isShell ? `Stop asking about ${several ? "these servers" : a.target}` : page ? "Stop asking about this site" : `Stop asking about ${toolLabel(a.tool)}`}</b>
                   <p>{isShell ? "This command and every later one in this chat, changes included, runs without your approval. Protected commands still ask."
+                    : page ? "The agent may open any address on this site in this chat without your approval."
                     : "This call and every later one in this chat runs without your approval."}</p>
-                  <button className="btn danger" onClick={() => { close(); onDecide({ decision: "always" }); }}>Allow every {isShell ? "command" : "call"} in this chat</button>
+                  <button className="btn danger" onClick={() => { close(); onDecide({ decision: "always" }); }}>{page ? "Allow this site" : `Allow every ${isShell ? "command" : "call"}`} in this chat</button>
                 </div>
               )}
             </Menu>
@@ -213,6 +215,7 @@ export default function ToolCard({ t, since, onStop, home }: { t: ToolItem; sinc
   const command = m.command || t.input?.command; // an edited command is what ran
   const line = isShell ? command : t.name === "web_search" ? t.input?.query : t.name === "fetch_url" ? t.input?.url : JSON.stringify(t.input || {});
   const { changes, undo } = isShell ? claims(t.input) : { changes: [], undo: "" };
+  const links: { title: string; url: string }[] = Array.isArray(m.links) ? m.links.filter((l: any) => /^https?:\/\//.test(l?.url)) : [];
   const state =
     t.status === "awaiting" ? <span className="warn">waiting for approval</span>
     : t.status === "next" ? <span>up next</span>
@@ -240,11 +243,14 @@ export default function ToolCard({ t, since, onStop, home }: { t: ToolItem; sinc
           {isShell && m.command && m.command !== t.input?.command && <div className="small muted">Edited before it ran. The agent proposed:</div>}
           {isShell && m.command && m.command !== t.input?.command && <pre className="code">{t.input?.command}</pre>}
           {isShell && m.command && m.command !== t.input?.command && <div className="small muted">What ran:</div>}
-          {isShell ? <pre className="code">{command}</pre> : <pre className="code">{JSON.stringify(t.input, null, 2)}</pre>}
+          {isShell ? <pre className="code">{command}</pre>
+            : t.name !== "web_search" && <pre className="code">{JSON.stringify(t.input, null, 2)}</pre>}
           {changes.length > 0 && <Changes rows={changes} />}
           {undo && <div className="undo"><b>To undo:</b> {undo}</div>}
           {m.shortened && <div className="small muted">Long output: the agent got only its start and end.</div>}
-          {t.result !== undefined && <pre className={"output" + (t.is_error ? " err" : "")}>{t.result || "(no output)"}</pre>}
+          {links.length > 0 && <ul className="links">{links.map((l, i) => (
+            <li key={i}><a href={l.url} target="_blank" rel="noreferrer noopener">{l.title || l.url}</a><span>{l.url.split("/")[2]}</span></li>))}</ul>}
+          {t.result !== undefined && !m.provider_search && <pre className={"output" + (t.is_error ? " err" : "")}>{t.result || "(no output)"}</pre>}
         </div>
       )}
     </div>

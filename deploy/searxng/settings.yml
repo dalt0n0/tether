@@ -1,0 +1,6 @@
+# SearXNG next to Tether (see "Web search" in the README). The secret comes from SEARXNG_SECRET in .env.
+use_default_settings: true
+server:
+  limiter: false # only Tether can reach it: the container publishes no port
+search:
+  formats: [html, json] # Tether reads json

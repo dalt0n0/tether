@@ -218,6 +218,12 @@ def _pdf_text(data: bytes) -> tuple[str, int, list[int]]:
     return "\n".join(parts), pages, scanned
 
 
+def pdf_text(data: bytes) -> str:
+    """The text of a PDF the agent opened from the web."""
+    text, pages, scanned = _pdf_text(data)
+    return _cap(text) + (f"\n[{len(scanned)} of {pages} pages are scans without readable text.]" if scanned else "")
+
+
 def inspect(data: bytes, name: str) -> dict:
     """Work out what an upload is and what goes to the model. Raises AttachmentError with a message for the user."""
     if not data:

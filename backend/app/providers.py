@@ -297,11 +297,16 @@ def _cache_marks(system: str, status: str, messages: list[dict]) -> tuple[list[d
     the conversation so far. The next call finds the second mark's prefix again and pays full price only for what is new."""
     mark = {"cache_control": {"type": "ephemeral"}}
     sys = [{"type": "text", "text": system, **mark}] + ([{"type": "text", "text": status}] if status else [])
-    last = messages[-1] if messages else None
-    if last and isinstance(last.get("content"), list) and last["content"]:
-        b = last["content"][-1]
-        if b.get("type") in ("tool_result", "image", "document") or (b.get("type") == "text" and b.get("text")):
-            messages = messages[:-1] + [{**last, "content": last["content"][:-1] + [{**b, **mark}]}]
+    # The provider looks back only 20 blocks from a mark, so a step with many results could miss the one before it: the
+    # user message before the last is marked as well.
+    before = max((i for i, m in enumerate(messages[:-1]) if m["role"] == "user"), default=None)
+    messages = list(messages)
+    for i in {len(messages) - 1, before} - {None, -1}:
+        m = messages[i]
+        if isinstance(m.get("content"), list) and m["content"]:
+            b = m["content"][-1]
+            if b.get("type") in ("tool_result", "image", "document") or (b.get("type") == "text" and b.get("text")):
+                messages[i] = {**m, "content": m["content"][:-1] + [{**b, **mark}]}
     return sys, messages
 
 
@@ -313,7 +318,7 @@ async def _anthropic(c, *args) -> Reply:
 
 
 async def _anthropic_once(client, c, model, system, messages, tools, max_tokens, hooks) -> Reply:
-    kwargs = dict(model=model, max_tokens=max_tokens, system=system, messages=messages, tools=tools)
+    kwargs = dict(model=model, max_tokens=max_tokens, system=system, messages=messages, **({"tools": tools} if tools else {}))
     key = (c["kind"], model)
     try:
         if key in _NO_STREAM:
@@ -323,12 +328,12 @@ async def _anthropic_once(client, c, model, system, messages, tools, max_tokens,
                 if ev.type == "text":
                     hooks.streamed = True
                     hooks.text(ev.text)
-                elif ev.type == "content_block_start" and getattr(ev.content_block, "type", "") == "tool_use":
+                elif ev.type == "content_block_start" and getattr(ev.content_block, "type", "") in ("tool_use", "server_tool_use"):
                     hooks.tool_pending(ev.content_block.name)
             msg = await stream.get_final_message()
     except Exception as e:
-        if hooks.streamed:
-            raise
+        if hooks.streamed or getattr(e, "status_code", None) in (401, 403, 404, 413, 429):
+            raise  # the same answer would come back without streaming
         # Some upstream models only work without streaming. Retry once without it, and remember that only
         # if the retry works (otherwise the request itself is the problem, not streaming).
         msg = await client.messages.create(**kwargs)
@@ -410,6 +415,37 @@ async def _raise_for(resp: httpx.Response, what: str) -> None:
         raise ProviderError(f"{what} returned {resp.status_code}: {body}", resp.status_code)
 
 
+def _arguments(raw: Any) -> dict:
+    """A tool call's arguments. Text that isn't a JSON object is passed on as it came: the agent refuses such a call
+    and tells the model why, instead of running it with something missing."""
+    if isinstance(raw, dict):
+        return raw
+    try:
+        args = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {"_unparsed": str(raw)}
+    return args if isinstance(args, dict) else {"_unparsed": str(raw)}
+
+
+def _add_call(calls: list[dict], tc: dict, hooks: Hooks) -> None:
+    """Add a streamed piece of a tool call. Servers differ: OpenAI numbers the calls and sends each in pieces; some local
+    ones give every call the same number, repeat the name with each piece, or send the arguments as an object."""
+    fn, index = tc.get("function") or {}, tc.get("index", 0)
+    slot = next((s for s in reversed(calls) if s["index"] == index), None)
+    if slot is None or (tc.get("id") and slot["id"] and tc["id"] != slot["id"]):
+        slot = {"index": index, "id": "", "name": "", "args": ""}
+        calls.append(slot)
+    slot["id"] = slot["id"] or tc.get("id") or ""
+    if fn.get("name") and fn["name"] != slot["name"]:
+        slot["name"] += fn["name"]
+        hooks.tool_pending(slot["name"])
+    args = fn.get("arguments")
+    if isinstance(args, dict):
+        slot["args"] = json.dumps(args)
+    elif args:
+        slot["args"] += str(args)
+
+
 async def _chat(c, model, system, messages, tools, max_tokens, hooks, cache=False) -> Reply:
     body: dict[str, Any] = {"model": model, "messages": _to_chat(system, messages), "stream": True,
                             "stream_options": {"include_usage": True}}
@@ -423,7 +459,7 @@ async def _chat(c, model, system, messages, tools, max_tokens, hooks, cache=Fals
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     if c["kind"] == "openrouter":
         headers.update({"X-Title": "Tether", "HTTP-Referer": "https://github.com/dalt0n0/tether"})
-    text, calls, finish, usage = "", {}, None, {}
+    text, calls, finish, usage = "", [], None, {}
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30)) as h:
         async with h.stream("POST", f"{_base(c)}/chat/completions", json=body, headers=headers) as resp:
             await _raise_for(resp, KINDS[c["kind"]]["label"])
@@ -438,25 +474,13 @@ async def _chat(c, model, system, messages, tools, max_tokens, hooks, cache=Fals
                         text += d["content"]
                         hooks.text(d["content"])
                     for tc in d.get("tool_calls") or []:
-                        slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["name"] += fn["name"]
-                            hooks.tool_pending(slot["name"])
-                        slot["args"] += fn.get("arguments") or ""
+                        _add_call(calls, tc, hooks)
                     finish = ch.get("finish_reason") or finish
     content: list[dict] = [{"type": "text", "text": text}] if text else []
-    for i in sorted(calls):
-        s = calls[i]
-        try:
-            args = json.loads(s["args"] or "{}")
-        except json.JSONDecodeError:
-            args = {"_unparsed": s["args"]}
+    for s in calls:
         content.append({"type": "tool_use", "id": s["id"] or f"call_{secrets.token_hex(6)}", "name": s["name"],
-                        "input": args if isinstance(args, dict) else {"value": args}})
-    stop = "tool_use" if calls else ("max_tokens" if finish == "length" else "end_turn")
+                        "input": _arguments(s["args"])})
+    stop = {"length": "max_tokens", "content_filter": "refusal"}.get(finish or "", "tool_use" if calls else "end_turn")
     seen = usage.get("prompt_tokens_details") or {}
     return Reply(content, stop, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0),
                  int(seen.get("cached_tokens") or 0), int(seen.get("cache_write_tokens") or 0))
@@ -608,8 +632,9 @@ async def _bedrock(c, model, system, status, messages, tools, max_tokens, hooks,
             content.append({"type": "tool_use", "id": tu["toolUseId"], "name": tu["name"], "input": tu.get("input") or {}})
     if text:
         hooks.text(text)  # Converse answers in one piece; ConverseStream's binary event stream isn't used
-    stop = data.get("stopReason")
-    stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else ("max_tokens" if stop == "max_tokens" else "end_turn")
+    stop = {"max_tokens": "max_tokens", "model_context_window_exceeded": "model_context_window_exceeded",
+            "guardrail_intervened": "refusal", "content_filtered": "refusal"}.get(
+        data.get("stopReason") or "", "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn")
     u = data.get("usage") or {}
     read, wrote = int(u.get("cacheReadInputTokens") or 0), int(u.get("cacheWriteInputTokens") or 0)
     return Reply(content, stop, int(u.get("inputTokens") or 0) + read + wrote, int(u.get("outputTokens") or 0), read, wrote)
@@ -695,10 +720,7 @@ async def _responses_once(c, body, tok, hooks) -> Reply:
         if item.get("type") == "message":
             out_text += "".join(p.get("text", "") for p in item.get("content") or [] if p.get("type") == "output_text")
         elif item.get("type") == "function_call":
-            try:
-                args = json.loads(item.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {"_unparsed": item.get("arguments")}
+            args = _arguments(item.get("arguments"))
             name = item.get("name", "")
             if item.get("namespace"):
                 name = name.split(".", 1)[-1]
@@ -708,6 +730,8 @@ async def _responses_once(c, body, tok, hooks) -> Reply:
         content.insert(0, {"type": "text", "text": out_text})
     u = final.get("usage") or {}
     stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
+    if final.get("status") == "incomplete" or final.get("incomplete_details"):
+        stop = "refusal" if (final.get("incomplete_details") or {}).get("reason") == "content_filter" else "max_tokens"
     return Reply(content, stop, int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0),
                  int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0))
 
