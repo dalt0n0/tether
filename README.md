@@ -166,6 +166,8 @@ variables intact. A command that was running when the connection dropped is stop
   (AES-128-CBC + HMAC-SHA256), using a key derived from `SECRET_KEY`.
 - Conversations and the audit log (including command output) are stored unencrypted in SQLite, readable by
   anyone with root on the host. Put the data volume on encrypted storage if that matters to you.
+- Backups are encrypted as a whole with a key derived from `SECRET_KEY`, and a changed or shortened one doesn't open. Someone who
+  takes over Tether can still delete what is in its backup folder, so let the share keep its own snapshots.
 
 **Containers**
 - Read-only root filesystem, all capabilities dropped, `no-new-privileges`, non-root user, PID and memory
@@ -246,7 +248,7 @@ How accounts are matched:
 ## Deploy
 
 Tether installs on any Debian 12+/Ubuntu 22.04+ machine (VM, container with Docker support, or bare metal)
-that your reverse proxy can reach. Providing that machine, its network and its backups is up to you.
+that your reverse proxy can reach. Providing that machine and its network is up to you.
 
 ```bash
 # as root on the Debian machine
@@ -280,6 +282,39 @@ Then:
    the port forward of TCP 443 to it.
 2. **Sign in** with the printed password. Set up two-factor (required by default), then change the password
    under Settings and remove `ADMIN_PASSWORD` from `.env`.
+
+## Backups
+
+Tether backs itself up once a day: users, chats, files, settings, stored credentials and the audit log. Admins set the time,
+see the backups, download one or make one right away under **Admin > Backups**. If a backup fails, a red notice
+appears in their sidebar.
+
+**Before you rely on them**
+1. **Save `SECRET_KEY` somewhere else**, such as your password manager. Backups are encrypted with it (AES-256-GCM), so they
+   can sit on a file server without anyone there reading your chats. Without the key, no backup can be opened.
+   `grep ^SECRET_KEY= /opt/tether/.env` shows it.
+2. **Keep them on another machine.** By default they go to a Docker volume next to Tether's data. Mount a share on the host,
+   set `BACKUP_PATH=/mnt/nas/tether` in `.env` and run `bash deploy/install.sh` again. User 1000 must be able to write there.
+
+Each backup is read back and compared before it counts. Tether keeps everything from the last 24 hours, then the newest of each
+day for 14 days (you can change that). Sign-ins aren't included. `.env`, `tls/` and your proxy's configuration aren't either.
+
+**Restore**, as root on the machine that hosts Tether:
+```bash
+cd /opt/tether
+docker compose exec tether python -m app.backup list
+docker compose stop tether
+docker compose run --rm --no-deps tether python -m app.backup restore <name from the list>
+docker compose up -d
+```
+It checks the whole backup first and asks before it changes anything. Everything in Tether goes back to that moment, including
+passwords and who has an account. Everyone signs in again, and servers need a new connect command. The database it replaced
+stays in the data volume as `tether.db.before-restore-<time>`; delete it once you're happy with the result.
+
+To restore a file you downloaded, use `restore - --yes < file.tbk` with `docker compose run -T`; the page shows the full command.
+
+**On a new machine**, install the same version or a newer one as usual, put the old `SECRET_KEY` into `.env`, then restore.
+`python -m app.backup verify <name>` checks a backup without changing anything. Do a trial restore on a spare machine now and then.
 
 ## Reverse proxy with Traefik
 
@@ -366,7 +401,7 @@ Other proxies work the same way: route the public paths above to Tether, pass We
 - [ ] `ADMIN_ALLOWED_CIDRS` lists only your networks, unless you use the UI without a VPN as described above.
 - [ ] A host or network firewall in front of the machine as well: allow 8000 from the proxy only. If you can, allow outbound only to your model providers (e.g. `ai.hatz.ai`, `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, `auth.openai.com`), `login.microsoftonline.com` and your MCP servers.
 - [ ] Keep the host and image up to date: `git pull && bash deploy/install.sh`.
-- [ ] Back up the `tether-data` volume **together with `.env`** (without the same `SECRET_KEY`, encrypted values can't be read).
+- [ ] `BACKUP_PATH` points to another machine, and `SECRET_KEY` is saved somewhere else too (see "Backups").
 - [ ] Optional: a geo-IP or CrowdSec middleware in front of the public routers.
 
 ## Connecting a server
@@ -580,6 +615,7 @@ backend/app/
   routing.py       Auto model: picks the fast or strong model for each step
   preview.py       the -WhatIf preview script sent to a session
   summaries.py     transcript, compaction and ticket-note prompts
+  backup.py        daily encrypted backups, and the restore command
   attachments.py   file uploads: type checks, text extraction, scanned-page rendering
   safety.py        read-only classifier + protected patterns
   mcp_manager.py   MCP clients (stdio + streamable HTTP)

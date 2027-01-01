@@ -6,6 +6,7 @@ import ModelSelect from "../components/ModelSelect";
 import Users from "./Users";
 import McpPage from "./Mcp";
 import Audit from "./Audit";
+import Backups from "./Backups";
 import Updates from "./Updates";
 
 const TABS = [
@@ -17,6 +18,7 @@ const TABS = [
   ["audit", "Audit log"],
   ["signin", "Sign-in"],
   ["agent", "Agent settings"],
+  ["backups", "Backups"],
   ["updates", "Updates"],
 ] as const;
 
@@ -40,6 +42,7 @@ export default function Admin() {
       {tab === "audit" && <Audit />}
       {tab === "signin" && <SignIn />}
       {tab === "agent" && <AgentSettings />}
+      {tab === "backups" && <Backups onChange={() => window.dispatchEvent(new Event("tether-update-checked"))} />}
       {tab === "updates" && <Updates onChecked={() => window.dispatchEvent(new Event("tether-update-checked"))} />}
     </div>
   );

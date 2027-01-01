@@ -53,22 +53,27 @@ function LiveSessions() {
   );
 }
 
-/** Admins only: a newer release is out. The server does the checking; this just asks what it knows. */
-function UpdateNotice() {
+/** Admins only: backups are failing, or a newer release is out. The server does the checking; this asks what it knows. */
+function AdminNotices() {
   const [version, setVersion] = useState<string | null>(null);
+  const [noBackup, setNoBackup] = useState(false);
   useEffect(() => {
-    const load = () => api("/api/version").then((r) => setVersion(r.update)).catch(() => {});
+    const load = () => api("/api/version").then((r) => { setVersion(r.update); setNoBackup(r.backup_failed); }).catch(() => {});
     load();
     const t = setInterval(load, 15 * 60_000);
     window.addEventListener("tether-update-checked", load);
     return () => { clearInterval(t); window.removeEventListener("tether-update-checked", load); };
   }, []);
-  if (!version) return null;
   return (
-    <NavLink to="/admin/updates" className="nav-update">
-      <Icon name="update" size={15} />
-      <span>Update available<b>{version}</b></span>
-    </NavLink>
+    <>
+      {noBackup && <NavLink to="/admin/backups" className="nav-warn fault"><Icon name="warn" size={15} /> Backups are failing</NavLink>}
+      {version && (
+        <NavLink to="/admin/updates" className="nav-update">
+          <Icon name="update" size={15} />
+          <span>Update available<b>{version}</b></span>
+        </NavLink>
+      )}
+    </>
   );
 }
 
@@ -151,7 +156,7 @@ export default function App() {
               {me.provider_mode === "personal" ? "Add your model provider" : isAdmin ? "Add a model provider" : "No model provider yet"}
             </NavLink>
           )}
-          {isAdmin && <UpdateNotice />}
+          {isAdmin && <AdminNotices />}
           <div className="me-row">
             <div className="me-name"><b>{me.display_name || me.username}</b><span>{me.role}</span></div>
             <button

@@ -8,7 +8,7 @@ RUN HZ_OUT_DIR=/ui/dist npx vite build
 
 # ---- runtime ----
 FROM python:3.15-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data STATIC_DIR=/app/static \
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data BACKUP_DIR=/backups STATIC_DIR=/app/static \
     HOME=/tmp NPM_CONFIG_CACHE=/tmp/npm UV_CACHE_DIR=/tmp/uv
 # nodejs/npm + uv only so stdio MCP servers (npx / uvx) can run.
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends nodejs npm ca-certificates tini \
@@ -18,7 +18,7 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt uv
 COPY backend/app ./app
 COPY --from=ui /ui/dist ./static
-RUN useradd -r -u 1000 tether && mkdir -p /data && chown tether /data
+RUN useradd -r -u 1000 tether && mkdir -p /data /backups && chown tether /data /backups
 USER tether
 VOLUME /data
 EXPOSE 8000

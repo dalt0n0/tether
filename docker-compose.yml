@@ -13,10 +13,13 @@ services:
       ALLOW_INSECURE_AGENT: "false"
       # Only the proxy may set X-Forwarded-For / -Proto (uvicorn reads this variable).
       FORWARDED_ALLOW_IPS: ${TRUSTED_PROXY:?set TRUSTED_PROXY in .env to your reverse proxy's IP}
+      BACKUP_PATH: ${BACKUP_PATH:-}  # only shown to admins
     ports:
       - "${TETHER_BIND:-0.0.0.0}:8000:8000"
     volumes:
       - tether-data:/data
+      # Daily backups: a folder on this host (BACKUP_PATH in .env, e.g. a mounted share), or else a Docker volume.
+      - ${BACKUP_PATH:-tether-backups}:/backups
       # Backend TLS (BACKEND_TLS=1): install.sh creates the certificate; the proxy pins it.
       - ./tls:/tls:ro
     read_only: true
@@ -46,3 +49,4 @@ services:
 
 volumes:
   tether-data:
+  tether-backups:

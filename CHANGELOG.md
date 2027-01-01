@@ -6,6 +6,16 @@ what each kind of version bump means.
 
 ## [Unreleased]
 
+### Added
+
+- **Daily backups**, encrypted with `SECRET_KEY` and checked after writing, under **Admin > Backups**. They are on by default and
+  go to a Docker volume; set `BACKUP_PATH` in `.env` to keep them on another machine. Admins see a notice when one fails.
+- **Restore** with one command, from the backup folder or from a downloaded file. See [Backups](README.md#backups).
+
+### Changed
+
+- Updated dependencies, including new major versions of the two fonts.
+
 ## [1.4.0] - 2026-12-30
 
 ### Added

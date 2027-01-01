@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, attachments, db, mcp_oauth, providers, routing, sso, summaries, updates, web, workflows
+from . import __version__, attachments, backup, db, mcp_oauth, providers, routing, sso, summaries, updates, web, workflows
 from .agent import DEFAULTS, MODES, cfg, conv_host_ids, record_usage, runners, stored_messages, watchers
 from .mcp_manager import mcp
 from .remote import MIN_IDLE, RESUME_DAYS, AgentSession, check_idle, enrollment, limits, remote, upsert_host
@@ -38,9 +38,11 @@ async def lifespan(app: FastAPI):
     await mcp.start_all()
     reaper = asyncio.create_task(remote.reap())
     watcher = asyncio.create_task(updates.watch(lambda: bool(cfg("update_check"))))
+    backups = asyncio.create_task(backup.watch(cfg))
     yield
     reaper.cancel()
     watcher.cancel()
+    backups.cancel()
     await mcp.stop_all()
     await remote.close_all()
 
@@ -602,16 +604,13 @@ def _check_setting(k: str, v: Any) -> Any:
         if not db.one("SELECT id FROM provider_connections WHERE id=? AND owner_id IS NULL", (v,)):
             raise HTTPException(400, "The default model must come from a shared connection")
         return v
-    if k == "update_check":
+    if k in ("update_check", "allow_persistent_sessions", "backup_enabled", "backup_key_saved"):
         if not isinstance(v, bool):
-            raise HTTPException(400, "update_check must be true or false")
-        return v
-    if k == "allow_persistent_sessions":
-        if not isinstance(v, bool):
-            raise HTTPException(400, "allow_persistent_sessions must be true or false")
+            raise HTTPException(400, f"{k} must be true or false")
         return v
     ranges = {"compact_tokens": (20_000, 2_000_000), "output_chars": (4_000, 60_000),
-              "session_idle_minutes": (MIN_IDLE, 10_080), "session_max_hours": (1, 168)}
+              "session_idle_minutes": (MIN_IDLE, 10_080), "session_max_hours": (1, 168),
+              "backup_minute": (0, 1439), "backup_keep_days": (1, 365)}
     if k in ranges:
         low, high = ranges[k]
         if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
@@ -1992,7 +1991,8 @@ def health():
 def version(user=User):
     """What the sidebar polls: the running version, and for admins whether a newer release is out."""
     rel = updates.latest() if has_role(user, "admin") else None
-    return {"version": __version__, "update": rel["version"] if rel else None}
+    return {"version": __version__, "update": rel["version"] if rel else None,
+            "backup_failed": has_role(user, "admin") and backup.problem() is not None}
 
 
 def _updates_out() -> dict:
@@ -2012,6 +2012,38 @@ def get_updates(user=Admin):
 async def check_updates(user=Admin):
     await updates.check_if_older_than(updates.CHECK_MIN_GAP)
     return _updates_out()
+
+
+def _backups_out() -> dict:
+    st = db.get_setting("backup_state") or {}
+    return {"enabled": bool(cfg("backup_enabled")), "minute": cfg("backup_minute"), "keep_days": cfg("backup_keep_days"),
+            "key_saved": bool(cfg("backup_key_saved")), "available": settings.backup_dir is not None,
+            "path": settings.backup_path, "same_disk": backup.same_disk(), "last_ok": st.get("ok_at"),
+            "problem": backup.problem(), "backups": backup.listing()}
+
+
+@app.get("/api/admin/backups")
+def get_backups(user=Admin):
+    return _backups_out()
+
+
+@app.post("/api/admin/backups")
+def make_backup(user=Admin):
+    try:
+        st = backup.make()
+    except backup.BackupError as e:
+        raise HTTPException(500, str(e))
+    _audit_admin(user, f"made a backup: {st['name']}")
+    return _backups_out()
+
+
+@app.get("/api/admin/backups/{name}")
+def download_backup(name: str, user=Admin):
+    """The file is encrypted with SECRET_KEY, which the browser never sees."""
+    if name not in {b["name"] for b in backup.listing()}:
+        raise HTTPException(404, "No such backup")
+    _audit_admin(user, f"downloaded a backup: {name}")
+    return FileResponse(settings.backup_dir / name, media_type="application/octet-stream", filename=name)
 
 
 # ---------------------------------------------------------------- static SPA ----
