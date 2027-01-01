@@ -99,6 +99,18 @@ else
   setval TLS_KEY_FILE ""
 fi
 
+# ---- backups -------------------------------------------------------------------------------
+# BACKUP_PATH: a folder on this machine (ideally a mounted share) instead of the Docker volume. The container writes
+# there as user 1000. A folder that already exists keeps its owner; we only check it.
+[ -n "${BACKUP_PATH:-}" ] && setval BACKUP_PATH "$BACKUP_PATH"
+BACKUP_PATH="$(getval BACKUP_PATH)"
+if [ -n "$BACKUP_PATH" ]; then
+  [[ "$BACKUP_PATH" == /* ]] || die "BACKUP_PATH must be a full path such as /mnt/nas/tether (it is '$BACKUP_PATH')."
+  [ -d "$BACKUP_PATH" ] || install -d -m 0700 -o 1000 -g 1000 "$BACKUP_PATH" || die "Could not create $BACKUP_PATH."
+  setpriv --reuid 1000 --regid 1000 --clear-groups test -w "$BACKUP_PATH" \
+    || warn "User 1000 can't write to $BACKUP_PATH, so backups will fail. Give it access, for example: chown 1000:1000 $BACKUP_PATH"
+fi
+
 # ---- sanity checks ------------------------------------------------------------------------
 DOMAIN="$(getval TETHER_DOMAIN)"; PUB="$(getval PUBLIC_URL)"
 [ -n "$(getval SECRET_KEY)" ] || die "SECRET_KEY is empty in .env."

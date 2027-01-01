@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, fmtTime } from "../api";
-import Icon from "../components/Icon";
+import Command from "../components/Command";
 
 const REPO = "https://github.com/dalt0n0/tether";
 
@@ -13,23 +13,6 @@ const install = {
   git: (v: string) => `cd /opt/tether && git fetch --tags && git checkout v${v} && bash deploy/install.sh`,
   files: (v: string) => `cd /opt/tether && curl -fsSL ${REPO}/archive/refs/tags/v${v}.tar.gz -o /root/tether-${v}.tgz && tar -tzf /root/tether-${v}.tgz > /dev/null && rm -rf backend frontend deploy && tar -xzf /root/tether-${v}.tgz --strip-components=1 && bash deploy/install.sh`,
 };
-
-function Command({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-  return (
-    <div className="cmd-block">
-      <pre className="mono">{text}</pre>
-      <button className="btn small" aria-label={`Copy the ${label} command`} onClick={copy}>
-        <Icon name={copied ? "check" : "copy"} size={13} /> {copied ? "Copied" : "Copy"}
-      </button>
-    </div>
-  );
-}
 
 export default function Updates({ onChecked }: { onChecked?: () => void }) {
   const [u, setU] = useState<any>(null);

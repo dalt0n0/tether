@@ -53,6 +53,10 @@ DEFAULTS = {
     "compact_tokens": 400_000,  # ...or once the model reads this many tokens per step, whichever comes first
     "output_chars": 20_000,  # the most the model gets of one tool result (its start and end)
     "update_check": True,  # ask GitHub twice a day whether there is a newer Tether release
+    "backup_enabled": True,  # one a day, see backup.py
+    "backup_minute": 420,  # minutes after midnight, UTC
+    "backup_keep_days": 14,
+    "backup_key_saved": False,  # an admin said SECRET_KEY is stored somewhere else
     "session_idle_minutes": settings.remote_idle_minutes,  # server sessions: see remote.limits
     "session_max_hours": settings.session_max_hours,
     "allow_persistent_sessions": False,

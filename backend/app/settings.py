@@ -26,6 +26,9 @@ class Settings:
     admin_username: str = field(default_factory=lambda: os.environ.get("ADMIN_USERNAME", "admin"))
     admin_password: str = field(default_factory=lambda: os.environ.get("ADMIN_PASSWORD", ""))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("DATA_DIR", "./data")).resolve())
+    # Where backups go (see backup.py). The container sets /backups, which compose maps to BACKUP_PATH on the host.
+    backup_dir: Path | None = field(default_factory=lambda: Path(os.environ["BACKUP_DIR"]).resolve() if os.environ.get("BACKUP_DIR") else None)
+    backup_path: str = field(default_factory=lambda: os.environ.get("BACKUP_PATH", "").strip())  # the host's name for it
     # Public base URL of this app (e.g. https://ops.example.com): the port-forwarded address that
     # servers connect back to, and the base of OAuth redirect URIs. Required in production.
     public_url: str = field(default_factory=lambda: os.environ.get("PUBLIC_URL", "").rstrip("/"))
